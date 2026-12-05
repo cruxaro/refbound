@@ -1,0 +1,52 @@
+# Refbound specification
+
+Refbound returns version-correct documentation evidence and static Python API compatibility information. A request for a specific version must never silently receive evidence from another version. After dependencies, indexes and model files are provisioned, retrieval runs locally without an LLM, network access or Waybrace. M0 covers design and feasibility.
+
+## Storage
+
+In one SQLite database, identify a snapshot by repository and full immutable Git commit ID. Map canonical package names and PEP 440 versions to snapshots with recorded tag/source provenance. Reject conflicting bindings. Preserve original file bytes and their digest, repo-relative path, heading hierarchy, and a half-open byte span with one-based display lines. Parse Markdown with markdown-it-py. An occurrence binds a clipped original span to a snapshot and content-addressed chunk. Hash exact chunk bytes with SHA-256 and verify equality before deduplication. Membership follows snapshot occurrences, even when versions share a commit or identical text.
+
+Key reusable embeddings by chunk and representation fingerprint. Include upstream model and artifact revisions, digests of weights/tokenizer/config, preprocessing and query/document prefixes, pooling, normalization, dimensions, dtype and distance metric. Keep incompatible representations in separate indexes. FTS5 rows reference snapshot occurrences. Each vec0 row represents one eligible chunk in a snapshot partition for one representation. It maps to that snapshot's occurrences. Reuse computed embeddings for identical bytes. Duplicate index entries across partitions as needed to preserve scope.
+
+Enable foreign keys on each connection. Validate virtual-table row relationships explicitly. Publish a snapshot and its metadata, FTS5 rows and vectors in one transaction. Readers see the last committed state. Compute bounded artifacts before the write transaction. Apply numbered schema migrations under a write lock and update the schema version only after validation. Roll back all writes on failure, including index rows and migration state. Reject newer schemas and rebuild incompatible indexes before activation.
+
+## Version resolution
+
+Canonicalize package names and use `packaging.version.Version` and `SpecifierSet`. An explicit exact version wins over environment-derived lock data. Without a pin, accept one exact lock entry compatible with the selected environment, markers, source and dependency groups. Conflicting versions, conflicting sources, or unresolved markers affecting selection yield `VERSION_AMBIGUOUS`. Treat ranges as constraints, never as proof of the installed version. A range without an exact target yields `VERSION_AMBIGUOUS`. An exact prerelease pin or applicable exact prerelease lock is valid. Pass prerelease policy explicitly when checking ranges. Require explicit prerelease intent or an applicable exact lock. Missing pins and unavailable snapshots yield `VERSION_UNAVAILABLE`; invalid or unsupported resolution yields a diagnostic with that verdict. Never infer a version from indexed inventory. No implicit fallback.
+
+## Retrieval
+
+Resolve scope first. Apply the snapshot restriction inside exact-symbol lookup, FTS5 candidate selection and vec0 KNN via an equality constraint on the partition key in the `MATCH`/top-k query. Distance ranking is limited to eligible vectors. Cap query and candidate work. Merge ranked lists by candidate ID using weighted reciprocal rank fusion, `sum(weight / (k + rank))`, with one-based ranks and fixed TOML settings. Stabilize score and cutoff ties using stable candidate IDs; bound tie handling and abstain if the cap prevents a deterministic cutoff. Optionally rerank a bounded prefix with the local cross-encoder. Calibrate sufficiency on labeled data with a frozen configuration and abstain when support is weak.
+
+Before returning evidence, validate its snapshot membership, digest and byte span against the original bytes and derive the quote from that span. Fail closed with a diagnostic on invalid provenance. Return the resolved version and commit, verdict, reason codes, match components and evidence with path, headings, span, quote and citation status. For compatibility, use Griffe statically, with inspection disabled, to compare two explicitly resolved snapshots. Report symbol status and evidence for each side independently, including unknowns.
+
+## Verdicts
+
+| State | Meaning |
+| --- | --- |
+| `SUFFICIENT_EVIDENCE` | Validated evidence supports the requested scope and covers the expected facets under calibrated criteria. |
+| `PARTIAL_EVIDENCE` | Validated evidence supports some facets. Return missing facets or reason codes. |
+| `INSUFFICIENT_EVIDENCE` | The target resolved but evidence could not pass provenance or sufficiency checks. |
+| `VERSION_UNAVAILABLE` | No supported exact target or usable snapshot is available. |
+| `VERSION_AMBIGUOUS` | The supplied context cannot identify one exact target. |
+
+Citation integrity verifies quote bytes and provenance. Semantic entailment assesses whether evidence supports a particular claim. A valid citation alone establishes neither entailment nor completeness.
+
+## Proposed interfaces
+
+Use argparse and local TOML configuration for index path, limits and model settings. `refbound query PACKAGE QUESTION [--version VERSION] [--lockfile PATH] [--symbol NAME]` emits the structured response as JSON. `refbound compare PACKAGE FROM TO SYMBOL` emits change labels and evidence with independent version scopes. Exit 0 for completed lookups, including abstention. Reserve 2 for invalid CLI input and 1 for operational failures. `refbound mcp` starts the official SDK over stdio.
+
+Proposed read-only MCP JSON schemas (required fields unmarked, `?` optional; all fields strings unless noted; reject unknown fields):
+
+- `query_evidence({package, query, version, symbol?}) -> {schema_version, scope?, verdict, reasons[], evidence[]}`
+- `compare_api({package, from_version, to_version, symbol}) -> {schema_version, from: EvidenceResponse, to: EvidenceResponse, labels: string[]}`
+
+`EvidenceResponse` is the output of `query_evidence`. `scope` holds package, version and commit. Each evidence object includes scope, original path, headings, byte and line spans, verbatim quote, citation status and rank details. Unresolved scopes return an empty evidence array.
+
+## Evaluation
+
+Use candidate snapshot pairs Pydantic 1.10.15/2.7.4, HTTPX 0.27.2/0.28.1, and FastAPI 0.99.1/0.100.0. Immutable commits and verified repository license texts are in [M0 verification](docs/m0-verification.md). Check per-file notices and linked assets before importing. Keep external licenses separate from project code.
+
+Record one JSONL row per request: `id`, `split` (calibration/held_out), `query`, `package`, `requested_version` (exact string), `answerability` (full/partial/none), `expected_evidence` (list of commit, path, start/end byte, relevance grade 0–3), `relevant_symbols` (qualified names), `expected_verdict`, `breaking_change_labels` (such as removed, signature_changed or behavior_changed). Pair rows by symbol or comparison group when a change spans versions.
+
+Target at least 120 labeled queries for v0.1. Include unchanged text, changed APIs, wrong-version lookalikes, prereleases, absent versions and unanswerable queries. Group by symbol/topic and version contrast to prevent variants crossing splits. Fit fusion, reranking and abstention on calibration. Freeze settings before held-out scoring. Report Recall@5, MRR@10 and nDCG@10 on answerable rows; wrong-version evidence rate and exact quote/provenance integrity across returned evidence; abstention precision/recall and selective accuracy versus coverage. Report p50/p95 retrieval latency, peak memory and database size with hardware, dataset and cache conditions. Zero wrong-version evidence in strict mode is mandatory. Set other numerical targets empirically.
