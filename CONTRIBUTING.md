@@ -1,6 +1,6 @@
 # Contributing
 
-Development takes place in the private Refbound repository. Use Python 3.12.16 and uv 0.13.13. Sync the lock before changing code, and keep test and probe runs offline once dependencies are available.
+Use Python 3.12.16 and uv 0.13.13. Sync the lock before changing code, and keep test and probe runs offline once dependencies are available.
 
 ```sh
 uv sync --locked --python 3.12.16

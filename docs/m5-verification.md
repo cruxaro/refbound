@@ -10,7 +10,7 @@ The README launch commands for direct invocation, Codex, Claude Code and Cursor 
 
 ## Offline workflow
 
-Use the approved [HTTPX source and license review](m4-verification.md). Obtain the two immutable objects in a local Git object store and provision the previously pinned models explicitly if needed. Keep these resources and the database in an operator-managed temporary directory. The following creates a fresh schema 1 index and upgrades it to schema 2 when the first API inventory publishes.
+Use the approved [HTTPX source and license review](m4-verification.md). Obtain the two immutable objects in a local Git object store and prepare the pinned models using the [current artifact instructions](../THIRD_PARTY_NOTICES.md#models-and-tokenizer-artifacts). Keep these resources and the database in an operator-managed temporary directory. The following creates a fresh schema 1 index and upgrades it to schema 2 when the first API inventory publishes.
 
 ```sh
 work=$(mktemp -d)

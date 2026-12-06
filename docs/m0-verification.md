@@ -41,17 +41,16 @@ These are fresh-process CPU measurements from one run per model after reprovisio
 
 The probe pins SHA-256 and byte size for each of ten files. It downloads only ONNX and tokenizer/config data. On the initial library API inspection, ONNX Runtime logged `Failed to persist telemetry device ID; using an in-memory identifier`. A fresh-process import with `ORT_DISABLE_TELEMETRY=1` produced no warning. The inference probe sets that variable before import, along with Hugging Face offline and telemetry controls. The no-telemetry requirement applies to future entry points as well.
 
-After the [locked dependency setup](../README.md#development), run the two explicit provisioning operations with network access and run the measurements offline:
+After the [locked dependency setup](../README.md#development), provision the embedding with network access. Supply the verified local reranker files under the same model root as described in the [current model setup](../THIRD_PARTY_NOTICES.md#models-and-tokenizer-artifacts). Run the measurements offline.
 
 ```sh
 model_root=$(mktemp -d)
 uv run --locked --offline python probes/models.py embedding "$model_root" --provision
-uv run --locked --offline python probes/models.py reranker "$model_root" --provision
 uv run --locked --offline python probes/models.py embedding "$model_root"
 uv run --locked --offline python probes/models.py reranker "$model_root"
 ```
 
-Here uv's `--offline` restricts dependency operations. The Python probe's `--provision` option explicitly downloads artifacts. Its default measurement path verifies and reuses the local files.
+Here uv's `--offline` restricts dependency operations. The Python probe's `--provision` option explicitly downloads embedding artifacts. Its default measurement path verifies and reuses the local files. The reranker download used for the original M0 measurements is disabled in this release.
 
 ## Evaluation corpus candidates
 

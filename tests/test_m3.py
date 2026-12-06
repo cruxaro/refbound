@@ -17,7 +17,7 @@ from refbound.database import connection, initialize, transaction
 from refbound.embeddings import REPRESENTATION, Embedded
 from refbound.inputs import Limits, RefboundError
 from refbound.materialize import materialize
-from refbound.model_artifacts import RERANKER, verify_model
+from refbound.model_artifacts import RERANKER, provision, verify_model
 from refbound.policy import (
     POLICY_SCHEMA,
     RULES,
@@ -438,6 +438,23 @@ def test_reranker_artifacts_and_cleanup(tmp_path: Path, monkeypatch: pytest.Monk
     with pytest.raises(RefboundError, match="unexpected file"):
         verify_model(RERANKER, directory)
     assert RERANKER_FINGERPRINT == RERANKER_FINGERPRINT.lower()
+
+
+def test_reranker_provisioning_requires_entitled_local_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def network(*args: object, **kwargs: object) -> None:
+        raise AssertionError("disabled reranker provisioning attempted a download")
+
+    root = tmp_path / "models"
+    monkeypatch.setattr("refbound.model_artifacts.urlopen", network)
+    with pytest.raises(RefboundError, match="provision-model reranker is disabled"):
+        provision(RERANKER, root / "reranker")
+    assert main(["--model-root", str(root), "provision-model", "reranker"]) == 1
+    result = capsys.readouterr()
+    assert not result.out
+    assert "Supply the exact pinned artifacts" in result.err
+    assert not root.exists()
 
 
 @pytest.mark.parametrize("output", [(), (float("inf"),), (1.0, 2.0)])

@@ -1,6 +1,8 @@
 # Frozen evaluation protocol
 
-This protocol is recorded before examining any held-out predictions. The original labels were authored by an assistant from pinned source. Independent review is pending. The development policy is unchanged, and held-out inference has not run.
+**Experimental software.** The original evaluation labels were assistant-authored from pinned source material. Independent human review remains pending. The evidence policy is development-calibrated, and held-out evaluation has not been performed. Citation integrity does not establish semantic entailment. Static API comparison does not establish behavioral compatibility.
+
+This protocol was recorded before examining any held-out predictions. The maintainer authorized experimental publication while deferring independent validation. That publication decision leaves the scientific protocol below, the frozen split, and the policy promotion criteria intact. [Experimental publication policy](release-readiness.md)
 
 ## Datasets and approvals
 

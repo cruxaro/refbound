@@ -1,6 +1,6 @@
 # Third-party licenses and attribution
 
-Refbound's original code, synthetic fixtures and SVG artwork are distributed under the repository's Apache-2.0 license. The distributions include Refbound source and its frozen development policy. Dependencies are declared in package metadata and are installed separately. Their wheels retain their own licenses and notices. The dependency lock records transitive versions and distribution hashes. The CycloneDX inventory accompanies the private candidate.
+Refbound's original code, synthetic fixtures and SVG artwork are distributed under the repository's Apache-2.0 license. The distributions include Refbound source and its frozen development policy. Dependencies are declared in package metadata and are installed separately. Their wheels retain their own licenses and notices. The dependency lock records transitive versions and distribution hashes. The CycloneDX inventory accompanies the experimental release.
 
 ## Direct runtime dependencies
 
@@ -20,10 +20,22 @@ Relevant separately installed transitive components include Hugging Face Tokeniz
 
 - The BAAI BGE-small-en-v1.5 embedding model is provisioned from Qdrant's ONNX conversion at `aa8f8b060edb00e03bfdd08813a2949946c8ba55`. The conversion's model card declares MIT. [Pinned conversion](https://huggingface.co/Qdrant/bge-small-en-v1.5-onnx-Q/tree/aa8f8b060edb00e03bfdd08813a2949946c8ba55), [Upstream model card](https://huggingface.co/BAAI/bge-small-en-v1.5)
 - The cross-encoder model card upstream identifies Apache-2.0. The pinned Xenova ONNX conversion at `a09144355adeed5f58c8ed011d209bf8ee5a1fec` points upstream. Its separate license and redistribution notices for the exact converted weights and tokenizer assets remain unresolved. [Upstream model card](https://huggingface.co/cross-encoder/ms-marco-MiniLM-L6-v2), [Pinned conversion](https://huggingface.co/Xenova/ms-marco-MiniLM-L-6-v2/tree/a09144355adeed5f58c8ed011d209bf8ee5a1fec)
-- The provisioning command is explicit and downloads pinned files directly from the original hosting location for local use, subject to its terms. The project does not mirror or bundle weights, tokenizer files, configuration assets, or model documentation. Linking and direct provisioning reduce distribution by this repository. They leave attribution, license applicability, and the converted artifacts' downstream rights to be confirmed before public distribution. The [artifact manifest](src/refbound/model_artifacts.py) records the revisions and verified bytes without copying artifacts.
+- `refbound provision-model embedding` explicitly downloads the pinned MIT-declared embedding artifacts from their hosting location. The experimental release disables `refbound provision-model reranker` before it makes a network request. Refbound distributes no model weights, tokenizer files, or model configuration files. The upstream Apache-2.0 declaration for MiniLM remains documented. It does not confirm the terms for each converted Xenova artifact.
+
+If you are entitled to use the exact pinned Xenova artifacts, place them under the configured model root. For example, with `--model-root /path/to/models`, use these relative paths.
+
+```text
+reranker/onnx/model.onnx
+reranker/config.json
+reranker/special_tokens_map.json
+reranker/tokenizer.json
+reranker/tokenizer_config.json
+```
+
+Use only revision `a09144355adeed5f58c8ed011d209bf8ee5a1fec` and the expected filenames, sizes, and SHA-256 values in the [artifact manifest](src/refbound/model_artifacts.py). Run `refbound --db /path/to/index.sqlite --model-root /path/to/models doctor` to verify readiness. Hybrid retrieval and reranking run offline and reject missing or differing files. The pinned provenance links are for identification and attribution.
 
 ## Evaluation material and brand
 
-The reviewed external corpus is HTTPX 0.27.2 at `609df7ecc0f7cb10a1c998aa9c269bba77337c5f` and 0.28.1 at `26d48e0634e6ee9cdc0533996db289ce4b430177`. The license files are identical, with SHA-256 `4ec59d544f12b5f539a3a716fd321ac58ccd8030b465221f2c880200cdf28d8d`. The [preserved BSD-3-Clause license](docs/licenses/httpx-BSD-3-Clause.txt) accompanies the reviewed references and any locally prepared excerpts. The HTTPX Code of Conduct adapts the PSF policy under CC BY-SA 3.0. The linked Wikimedia proxy diagram is CC0. Neither is included in the candidate distributions. Source anchors and labeled evaluation fixtures stay in Git for audit or in the private review packet. Corpus files and indexes are outside the distributions. [Corpus source and linked-asset review](docs/m2-verification.md), [Python source review](docs/m4-verification.md)
+The reviewed external corpus is HTTPX 0.27.2 at `609df7ecc0f7cb10a1c998aa9c269bba77337c5f` and 0.28.1 at `26d48e0634e6ee9cdc0533996db289ce4b430177`. Their identical license files have SHA-256 `4ec59d544f12b5f539a3a716fd321ac58ccd8030b465221f2c880200cdf28d8d`. The [preserved BSD-3-Clause license](docs/licenses/httpx-BSD-3-Clause.txt) and original HTTPX copyright apply to the HTTPX source excerpts in the evaluation fixtures, including historical revisions. The HTTPX Code of Conduct adapts the PSF policy under CC BY-SA 3.0. The linked Wikimedia proxy diagram is CC0. Neither is distributed. The private review packet, corpus files, and indexes are outside the release. [Corpus source and linked-asset review](docs/m2-verification.md), [Python source review](docs/m4-verification.md)
 
 The SVG logo uses original geometry. The wordmark requests Inter from the display environment and falls back to a system sans serif. Inter and JetBrains Mono are design references under the SIL Open Font License 1.1. Font files are not bundled. [Inter license](https://github.com/rsms/inter/blob/master/LICENSE.txt), [JetBrains Mono license](https://github.com/JetBrains/JetBrainsMono/blob/master/OFL.txt)

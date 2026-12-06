@@ -1,10 +1,11 @@
 # Changelog
 
-## 0.1.0 private release candidate
+## 0.1.0 experimental prerelease
 
 - Index immutable Markdown snapshots and resolve evidence to an exact Python package version.
 - Retrieve and rerank evidence locally with verified citations and a development-only abstention policy.
 - Build static Python API inventories and compare exact version endpoints.
 - Serve four read-only MCP stdio tools and provide an offline CLI readiness report.
 - Reject invalid UTF-8 in MCP frames before dispatch.
-- Build and verify a wheel and source distribution. Held-out scoring and public release remain gated on independent human review and publication checks.
+- Build and verify a wheel and source distribution. Disable Xenova downloads and preserve verification of entitled local reranker files.
+- Release experimentally with a development-calibrated policy. Independent human review and held-out evaluation remain pending.

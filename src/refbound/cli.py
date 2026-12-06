@@ -20,7 +20,7 @@ from refbound.materialize import materialize
 from refbound.model_artifacts import EMBEDDING, RERANKER, provision
 from refbound.policy import DEFAULT_POLICY
 from refbound.ranking import RetrievalSettings, symbol_score
-from refbound.reranker import RERANKER_FINGERPRINT, RerankSettings, reranking_runtime
+from refbound.reranker import RerankSettings, reranking_runtime
 from refbound.retrieval import TrustRun, query
 from refbound.store import ingest, inspect, list_versions
 
@@ -153,7 +153,7 @@ def _parser() -> argparse.ArgumentParser:
     commands.add_parser("doctor", help="report offline index, model, policy and MCP readiness")
     commands.add_parser("mcp", help="serve read-only evidence and API tools over stdio")
     models = commands.add_parser(
-        "provision-model", help="explicitly download and verify the pinned CPU model"
+        "provision-model", help="download and verify the pinned embedding model"
     )
     models.add_argument("kind", nargs="?", choices=("embedding", "reranker"), default="embedding")
     vectors = commands.add_parser(
@@ -315,19 +315,12 @@ def main(argv: list[str] | None = None) -> int:
             result = asdict(binding)
         elif args.command == "provision-model":
             manifest = RERANKER if args.kind == "reranker" else EMBEDDING
-            try:
-                provision(manifest, settings.model.root.resolve() / args.kind)
-            except RefboundError as error:
-                raise RefboundError(f"{error}; retry with a clean --model-root") from error
+            provision(manifest, settings.model.root.resolve() / args.kind)
             result = {
                 "artifact_revision": manifest.revision,
                 "files": len(manifest.files),
-                "representation_fingerprint": (
-                    RERANKER_FINGERPRINT if manifest is RERANKER else REPRESENTATION.fingerprint()
-                ),
+                "representation_fingerprint": REPRESENTATION.fingerprint(),
             }
-            if manifest is RERANKER:
-                result["reranker_fingerprint"] = RERANKER_FINGERPRINT
         elif args.command == "build-vectors":
             with embedding_runtime(settings.model) as embedder:
                 result = asdict(

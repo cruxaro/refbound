@@ -110,7 +110,7 @@ With a temporary HTTPX SQLite index populated according to the [M2 commands and 
 model_root=$(mktemp -d)
 calibration_work=$(mktemp -d)
 uv run --locked refbound --model-root "$model_root" provision-model embedding
-uv run --locked refbound --model-root "$model_root" provision-model reranker
+# Supply the exact entitled reranker files locally under "$model_root/reranker".
 uv run --locked --offline python probes/m3_calibration.py \
   freeze "$calibration_work" "$httpx_index" "$model_root"
 uv run --locked --offline python probes/m3_calibration.py \
@@ -122,6 +122,8 @@ uv run --locked --offline python probes/m3_calibration.py \
 ```
 
 The measurement writes the chosen policy to the temporary work directory. The checked-in policy is the development result for the frozen calibration manifest. The default threshold depends on the exact model, preprocessing, settings and selected corpus. Ordinary instruction-shaped content and negative wording can reduce coverage. Content warnings are heuristic indicators. They preserve source bytes and offer no guarantee about downstream agent interpretation. General entailment, human-reviewed labels, and held-out performance are separate work.
+
+The experimental release disables the Xenova download command used during M3. See the current [local artifact setup](../THIRD_PARTY_NOTICES.md#models-and-tokenizer-artifacts).
 
 The offline wheel build included the policy JSON and existing SQLite migration. No weights or tokenizer assets were packaged.
 

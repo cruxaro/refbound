@@ -5,13 +5,15 @@
 
 **Evidence, bound to version.** Refbound retrieves citable documentation for an exact Python package version and compares static API declarations across releases.
 
+**Experimental software.** Evaluation labels were assistant-authored from pinned source material. Independent human review is pending. The evidence policy is development-calibrated, and held-out evaluation has not been performed. Citation integrity does not establish semantic entailment. Static API comparison does not establish behavioral compatibility. [Experimental publication policy](docs/release-readiness.md)
+
 ## What Refbound solves
 
 When documentation and installed code differ, Refbound resolves each request to one indexed version and immutable Git commit. It validates returned text against its original file and byte span. Compatibility reports identify structural changes and cite the before and after declarations.
 
 ## Installation
 
-Use Python 3.12.16 and uv 0.13.13 in a private checkout. The v0.1.0 candidate was verified on macOS arm64 and Linux x86-64. Use the locked environment for provisioning and later offline operations.
+Use Python 3.12.16 and uv 0.13.13. Refbound v0.1.0 was verified on macOS arm64 and Linux x86-64. Use the locked environment for installation and later offline operations.
 
 ```sh
 uv sync --locked --python 3.12.16
@@ -34,7 +36,7 @@ For your own corpus, ingest a specific local repo and ref with `ingest --repo â€
 
 ## Exact-version evidence query
 
-Once the HTTPX index and pinned model files are prepared, run a hybrid query against one version. Explicit provisioning is the network step. The query runs locally on CPU.
+Once the HTTPX index and pinned model files are prepared, run a hybrid query against one version. The query runs locally on CPU. `provision-model embedding` can download and verify the pinned embedding model. Refbound's Xenova downloader is disabled. If you are entitled to use the pinned reranker artifacts, provide them locally as described in the [model setup and attribution](THIRD_PARTY_NOTICES.md#models-and-tokenizer-artifacts). Refbound verifies their sizes and SHA-256 digests and fails closed if any file is missing or differs.
 
 ```sh
 uv run --locked --offline refbound --db "$httpx_index" --model-root "$model_root" \
@@ -99,7 +101,7 @@ Immutable Git source enters one SQLite store. FTS5, sqlite-vec and exact symbols
 
 ## Reproducible results
 
-The reviewed corpus scope is HTTPX 0.27.2 and 0.28.1 plus original synthetic cases. On the 42 source-authored structural cases, the candidate matched 42 expectations and verified 101 of 101 returned API citations. Those labels await independent human review. The 86 calibration cases and 43 frozen held-out cases are documented in the [evaluation protocol](docs/evaluation.md). Held-out results are pending. [Measurements and reproduction commands](docs/m6-verification.md)
+The verification corpus is HTTPX 0.27.2 and 0.28.1 plus original synthetic cases. In the M6 checks, 42 structural comparisons matched the assistant-authored expectations, and all 101 returned API citations verified. The 86 calibration cases and 43 unevaluated, frozen held-out cases are documented in the [evaluation protocol](docs/evaluation.md). [Measurements and reproduction commands](docs/m6-verification.md)
 
 ## Security and limitations
 

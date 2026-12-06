@@ -84,6 +84,11 @@ RERANKER = Model(
     ),
 )
 
+_LOCAL_RERANKER = (
+    "provision-model reranker is disabled. Supply the exact pinned artifacts you are "
+    "entitled to use under the configured model root's reranker directory"
+)
+
 
 def verify_file(path: Path, artifact: Artifact) -> None:
     try:
@@ -123,10 +128,17 @@ def verify_model(model: Model, directory: Path) -> None:
         for artifact in model.files:
             verify_file(directory / artifact.path, artifact)
     except (RefboundError, OSError) as error:
-        raise RefboundError(f"{error}; run provision-model in a clean model directory") from error
+        hint = (
+            _LOCAL_RERANKER
+            if model.repository == RERANKER.repository
+            else "Run provision-model embedding in a clean model directory"
+        )
+        raise RefboundError(f"{error}. {hint}") from error
 
 
 def provision(model: Model, directory: Path) -> None:
+    if model.repository == RERANKER.repository:
+        raise RefboundError(_LOCAL_RERANKER)
     directory = directory.absolute()
     if directory.resolve() != directory:
         raise RefboundError("model directory must not be a symlink")
