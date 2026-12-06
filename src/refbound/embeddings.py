@@ -83,6 +83,17 @@ class Embedded:
     truncated: bool
 
 
+def configure_offline_runtime() -> None:
+    for name, expected in _RUNTIME.items():
+        if version(name) != expected:
+            raise RefboundError(f"embedding runtime requires locked {name} {expected}")
+    # Set before importing the native runtime and keep all inference offline.
+    os.environ["ORT_DISABLE_TELEMETRY"] = "1"
+    os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["TOKENIZERS_PARALLELISM"] = "false"
+
+
 class Embedder:
     def __init__(self, settings: ModelSettings) -> None:
         self.settings = settings
@@ -100,14 +111,7 @@ class Embedder:
     def _load(self) -> tuple[TextEmbedding, Tokenizer]:
         directory = self.settings.directory
         verify_model(EMBEDDING, directory)
-        for name, expected in _RUNTIME.items():
-            if version(name) != expected:
-                raise RefboundError(f"embedding runtime requires locked {name} {expected}")
-        # Set before importing the native runtime and keep all inference offline.
-        os.environ["ORT_DISABLE_TELEMETRY"] = "1"
-        os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
-        os.environ["HF_HUB_OFFLINE"] = "1"
-        os.environ["TOKENIZERS_PARALLELISM"] = "false"
+        configure_offline_runtime()
 
         import onnxruntime
         from fastembed import TextEmbedding

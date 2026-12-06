@@ -3,7 +3,7 @@
 import math
 import sqlite3
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from time import monotonic
 from typing import Literal
@@ -11,6 +11,13 @@ from typing import Literal
 from refbound.database import SCHEMA_VERSION, connection, transaction
 from refbound.embeddings import REPRESENTATION, Embedded
 from refbound.inputs import InputError, Limits, RefboundError
+from refbound.policy import (
+    DecisionSignals,
+    decide,
+    load_policy,
+    require_compatible,
+    retrieval_fingerprint,
+)
 from refbound.ranking import (
     Component,
     Match,
@@ -20,7 +27,9 @@ from refbound.ranking import (
     symbol_score,
     weighted_rrf,
 )
+from refbound.reranker import RERANKER_FINGERPRINT, Relevance, RerankSettings, Score
 from refbound.resolution import Diagnostic, resolve_version
+from refbound.signals import candidate_signals, facets, reranker_input, warnings
 from refbound.store import Binding, Citation, citations, lookup_version
 from refbound.vectors import (
     Representation,
@@ -31,6 +40,25 @@ from refbound.vectors import (
 )
 
 Mode = Literal["hybrid", "bm25", "dense"]
+RESPONSE_SCHEMA_VERSION = 2
+
+
+@dataclass(frozen=True)
+class TrustRun:
+    score: Score
+    settings: RerankSettings = RerankSettings()
+    policy_path: Path | None = None
+    diagnostic_candidates: bool = False
+
+
+@dataclass(frozen=True)
+class RerankMatch:
+    score: float
+    rank: int
+    citation_reference_id: str
+    query_truncated: bool
+    passage_truncated: bool
+    warnings: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -41,6 +69,10 @@ class Evidence:
     fusion_score: float
     occurrence_count: int
     occurrences: tuple[Citation, ...]
+    retrieval_rank: int = 0
+    final_rank: int = 0
+    reranker: RerankMatch | None = None
+    warnings: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -57,6 +89,13 @@ class QueryResult:
     evidence: tuple[Evidence, ...]
     candidate_count: int
     channel_counts: dict[str, int]
+    response_schema_version: int = RESPONSE_SCHEMA_VERSION
+    database_schema_version: int = SCHEMA_VERSION
+    reranker_fingerprint: str | None = None
+    policy_fingerprint: str | None = None
+    calibration_scope: str | None = None
+    decision_signals: DecisionSignals | None = None
+    diagnostic_candidates: tuple[Evidence, ...] = ()
 
 
 class RetrievalError(RefboundError):
@@ -214,6 +253,7 @@ def query(
     embed_query: Callable[[bytes], Embedded] | None = None,
     representation: Representation = REPRESENTATION,
     include_symbols: bool = True,
+    trust: TrustRun | None = None,
 ) -> QueryResult:
     raw_question = _question(question)
     if mode not in {"hybrid", "bm25", "dense"}:
@@ -221,8 +261,6 @@ def query(
     cap = settings.result_limit if result_limit is None else result_limit
     if type(cap) is not int or not 1 <= cap <= 30:
         raise InputError("query result limit must be an integer from 1 to 30")
-    expression = lexical_query(question) if mode != "dense" else ""
-    identifiers = query_symbols(question if mode == "hybrid" else "", symbol)
     requested_package, requested_version = package[:200], pin[:128] if pin is not None else None
     resolution = resolve_version(package, pin, lockfile)
     scope = None
@@ -254,6 +292,8 @@ def query(
         assert resolution.diagnostic is not None
         return response(resolution.verdict, (resolution.diagnostic,))
     target = resolution.target
+    expression = lexical_query(question, truncate=True) if mode != "dense" else ""
+    identifiers = query_symbols(question if mode == "hybrid" else "", symbol)
     notes = []
     channels: dict[str, list[Match]] = {}
     candidate_cap = settings.candidate_limit
@@ -309,7 +349,8 @@ def query(
                 )
             fused = weighted_rrf(channels, settings.weights(), settings.rrf_k)
             results = []
-            for item in fused[:cap]:
+            pool_size = trust.settings.candidate_limit if trust is not None else cap
+            for rank, item in enumerate(fused[:pool_size], start=1):
                 try:
                     count, sources = citations(
                         db, scope, item.chunk, settings.occurrence_limit, item.preferred_occurrence
@@ -317,7 +358,25 @@ def query(
                 except (RefboundError, UnicodeError) as error:
                     raise RetrievalError("PROVENANCE_INVALID", str(error)) from error
                 results.append(
-                    Evidence(item.chunk, scope, item.components, item.score, count, sources)
+                    Evidence(
+                        item.chunk,
+                        scope,
+                        item.components,
+                        item.score,
+                        count,
+                        sources,
+                        retrieval_rank=rank,
+                        final_rank=rank,
+                        warnings=tuple(
+                            sorted(
+                                {
+                                    code
+                                    for citation in sources
+                                    for code in warnings(reranker_input(citation))
+                                }
+                            )
+                        ),
+                    )
                 )
             if not results:
                 notes.append(
@@ -325,7 +384,7 @@ def query(
                         "NO_CANDIDATES", "no scoped candidates matched the selected channels"
                     )
                 )
-            return response(
+            baseline = response(
                 "RANKED_CANDIDATES",
                 tuple(notes),
                 tuple(results),
@@ -339,3 +398,142 @@ def query(
             return response("RETRIEVAL_UNAVAILABLE", (Diagnostic(code, str(error)[:500]),))
         finally:
             db.set_progress_handler(None, 0)
+    if trust is None:
+        return baseline
+    return _trust_result(baseline, question, symbol, settings, include_symbols, cap, trust)
+
+
+def _trust_result(
+    baseline: QueryResult,
+    question: str,
+    symbol: str | None,
+    settings: RetrievalSettings,
+    include_symbols: bool,
+    limit: int,
+    trust: TrustRun,
+) -> QueryResult:
+    result = replace(baseline, reranker_fingerprint=RERANKER_FINGERPRINT)
+    policy = None
+    if trust.policy_path is not None:
+        try:
+            policy = load_policy(trust.policy_path)
+            require_compatible(
+                policy,
+                baseline.representation_fingerprint or "",
+                retrieval_fingerprint(baseline.mode, settings, trust.settings, include_symbols),
+            )
+            result = replace(
+                result, policy_fingerprint=policy.fingerprint(), calibration_scope="development"
+            )
+        except RefboundError as error:
+            return _trust_failure(result, "POLICY_INCOMPATIBLE", str(error))
+
+    try:
+        reranked, relevance = _rerank(question, baseline.evidence, trust)
+    except RefboundError as error:
+        return _trust_failure(result, "RERANKER_UNAVAILABLE", str(error))
+    if policy is None:
+        return replace(result, evidence=reranked[:limit])
+
+    parts = facets(question)
+    if len(parts) > 8:
+        return _trust_failure(
+            result, "FACET_BUDGET_EXCEEDED", "provide at most eight question facets"
+        )
+    rows = [
+        candidate_signals(
+            item.candidate_id,
+            parts,
+            question,
+            symbol,
+            item.occurrences[0],
+            score,
+            frozenset(item.components),
+        )
+        for item, score in zip(reranked, relevance, strict=True)
+    ]
+    hints = query_symbols(question, None) - ({symbol} if symbol else set())
+    decision = decide(
+        rows,
+        parts,
+        symbol,
+        hints,
+        any(note.code == "QUERY_EMBEDDING_TRUNCATED" for note in baseline.diagnostics),
+        policy.thresholds,
+        limit,
+    )
+    accepted_items = (item for item in reranked if item.candidate_id in decision.accepted)
+    accepted = tuple(
+        replace(
+            item,
+            occurrences=item.occurrences[:1],
+            warnings=item.reranker.warnings if item.reranker is not None else (),
+            final_rank=rank,
+        )
+        for rank, item in enumerate(accepted_items, start=1)
+    )
+    return replace(
+        result,
+        verdict=decision.verdict,
+        sufficiency="calibrated",
+        evidence=accepted,
+        diagnostics=decision.diagnostics,
+        decision_signals=decision.signals,
+        diagnostic_candidates=reranked[:limit] if trust.diagnostic_candidates else (),
+    )
+
+
+def _rerank(
+    question: str, candidates: tuple[Evidence, ...], trust: TrustRun
+) -> tuple[tuple[Evidence, ...], tuple[Relevance, ...]]:
+    if not candidates:
+        return (), ()
+    deadline = monotonic() + trust.settings.time_budget_seconds
+    scores = trust.score(question, [reranker_input(item.occurrences[0]) for item in candidates])
+    if monotonic() >= deadline:
+        raise RefboundError("reranker exceeded its time budget")
+    if len(scores) != len(candidates) or any(
+        not isinstance(score, Relevance)
+        or type(score.score) not in {int, float}
+        or not math.isfinite(score.score)
+        or type(score.query_truncated) is not bool
+        or type(score.passage_truncated) is not bool
+        for score in scores
+    ):
+        raise RefboundError("invalid reranker output count or score")
+    ranked = sorted(
+        zip(candidates, scores, strict=True),
+        key=lambda pair: (
+            -pair[1].score,
+            pair[0].candidate_id,
+        ),
+    )
+    items = []
+    for rank, (item, score) in enumerate(ranked, start=1):
+        citation = item.occurrences[0]
+        if citation.reference is None:
+            raise RefboundError("reranker requires a verified citation reference")
+        items.append(
+            replace(
+                item,
+                final_rank=rank,
+                reranker=RerankMatch(
+                    score.score,
+                    rank,
+                    citation.reference.reference_id,
+                    score.query_truncated,
+                    score.passage_truncated,
+                    warnings(reranker_input(citation)),
+                ),
+            )
+        )
+    return tuple(items), tuple(score for _, score in ranked)
+
+
+def _trust_failure(result: QueryResult, code: str, reason: str) -> QueryResult:
+    return replace(
+        result,
+        verdict="RETRIEVAL_UNAVAILABLE",
+        evidence=(),
+        diagnostics=(Diagnostic(code, reason[:500]),),
+    )

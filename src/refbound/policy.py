@@ -1,0 +1,277 @@
+"""Versioned calibration metadata and an explainable selective evidence policy."""
+
+import json
+import re
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass
+from hashlib import sha256
+from pathlib import Path
+
+from refbound.inputs import RefboundError
+from refbound.model_artifacts import RERANKER
+from refbound.ranking import RetrievalSettings
+from refbound.reranker import RERANKER_FINGERPRINT, RerankSettings
+from refbound.resolution import Diagnostic
+from refbound.signals import FEATURE_VERSION, CandidateSignals
+
+POLICY_SCHEMA = 1
+RULES = (
+    "quality-and-overlap; explicit-symbol; exclude-truncation-warnings-conflicts; facet-coverage-v1"
+)
+DEFAULT_POLICY = Path(__file__).with_name("policies") / "m3-v1.json"
+
+
+def digest_json(data: object) -> str:
+    return sha256(
+        json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    ).hexdigest()
+
+
+def retrieval_fingerprint(
+    mode: str, settings: RetrievalSettings, reranking: RerankSettings, include_symbols: bool
+) -> str:
+    return digest_json(
+        {
+            "mode": mode,
+            "retrieval": asdict(settings),
+            "reranker": asdict(reranking),
+            "include_symbols": include_symbols,
+            "candidate_assembly": "rrf-prefix-first-verified-citation-v1",
+        }
+    )
+
+
+@dataclass(frozen=True)
+class Thresholds:
+    score: float
+    overlap: float
+    margin: float
+
+    def __post_init__(self) -> None:
+        values = self.score, self.overlap, self.margin
+        if (
+            any(type(value) not in {float, int} for value in values)
+            or not -100 <= self.score <= 100
+            or not 0 < self.overlap <= 1
+            or not 0 <= self.margin <= 100
+        ):
+            raise RefboundError("invalid calibration score, overlap or margin threshold")
+
+
+@dataclass(frozen=True)
+class Calibration:
+    policy_schema_version: int
+    reranker_artifact: str
+    reranker_revision: str
+    reranker_fingerprint: str
+    embedding_fingerprint: str
+    retrieval_fingerprint: str
+    feature_version: str
+    calibration_digest: str
+    sample_counts: dict[str, int]
+    thresholds: Thresholds
+    decision_rules: str
+
+    def fingerprint(self) -> str:
+        return digest_json(asdict(self))
+
+
+def load_policy(path: Path) -> Calibration:
+    try:
+        if not path.is_file():
+            raise RefboundError("calibration policy must be a readable regular file")
+        with path.open("rb") as file:
+            raw = file.read(16385)
+        if len(raw) > 16384:
+            raise RefboundError("calibration policy exceeds its 16 KiB limit")
+        data = json.loads(raw)
+        thresholds = Thresholds(**data.pop("thresholds"))
+        policy = Calibration(**data, thresholds=thresholds)
+        counts = policy.sample_counts
+        if (
+            type(policy.policy_schema_version) is not int
+            or policy.policy_schema_version != POLICY_SCHEMA
+            or policy.feature_version != FEATURE_VERSION
+            or policy.decision_rules != RULES
+            or not all(
+                isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value)
+                for value in (
+                    policy.reranker_fingerprint,
+                    policy.embedding_fingerprint,
+                    policy.retrieval_fingerprint,
+                    policy.calibration_digest,
+                )
+            )
+            or not isinstance(counts, dict)
+            or set(counts) != {"full", "partial", "none", "unavailable"}
+            or any(type(value) is not int or not 0 <= value <= 10000 for value in counts.values())
+            or not sum(counts.values())
+        ):
+            raise RefboundError(
+                "incompatible policy schema, feature version, rules, or sample counts"
+            )
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        AttributeError,
+        RecursionError,
+        RefboundError,
+    ) as error:
+        raise RefboundError(
+            f"invalid calibration policy: {error}; select a compatible --policy file"
+        ) from error
+    return policy
+
+
+def require_compatible(policy: Calibration, embedding: str, retrieval: str) -> None:
+    if (
+        policy.reranker_artifact != RERANKER.repository
+        or policy.reranker_revision != RERANKER.revision
+        or policy.reranker_fingerprint != RERANKER_FINGERPRINT
+        or policy.embedding_fingerprint != embedding
+        or policy.retrieval_fingerprint != retrieval
+    ):
+        raise RefboundError(
+            "calibration does not match the model or retrieval configuration; "
+            "use a compatible --policy or explicitly request --retrieval-only"
+        )
+
+
+@dataclass(frozen=True)
+class DecisionSignals:
+    candidate_count: int
+    top_score: float | None
+    score_margin: float | None
+    agreeing_candidates: int
+    relevant_candidates: int
+    explicit_symbol: str | None
+    explicit_symbol_present: bool | None
+    missing_identifier_hints: tuple[str, ...]
+    query_truncated: bool
+    truncated_passages: int
+    untrusted_passages: int
+    polarity_conflicts: int
+    supported_facets: tuple[str, ...]
+    missing_requirements: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Decision:
+    verdict: str
+    accepted: tuple[str, ...]
+    diagnostics: tuple[Diagnostic, ...]
+    signals: DecisionSignals
+
+
+def decide(
+    rows: Sequence[CandidateSignals],
+    facets: tuple[str, ...],
+    explicit_symbol: str | None,
+    hints: frozenset[str],
+    embedding_truncated: bool,
+    thresholds: Thresholds,
+    limit: int,
+) -> Decision:
+    top = rows[0].relevance.score if rows else None
+    margin = top - rows[1].relevance.score if top is not None and len(rows) > 1 else None
+    query_truncated = embedding_truncated or any(row.relevance.query_truncated for row in rows)
+    passing = [
+        row
+        for row in rows
+        if row.relevance.score >= thresholds.score
+        and not row.warnings
+        and not row.relevance.passage_truncated
+        and row.explicit_symbol_present
+    ]
+    conflicts = {
+        index
+        for row in passing
+        for index, (overlap, conflict) in enumerate(
+            zip(row.coverage, row.polarity_conflicts, strict=True)
+        )
+        if overlap >= thresholds.overlap and conflict
+    }
+    supported: set[int] = set()
+    accepted: list[str] = []
+    eligibility = 0
+    if not query_truncated and (margin is None or margin >= thresholds.margin):
+        for row in passing:
+            covered = {
+                index
+                for index, overlap in enumerate(row.coverage)
+                if overlap >= thresholds.overlap
+                and index not in conflicts
+                and (row.agreement or overlap >= 0.8)
+            }
+            if covered:
+                eligibility += 1
+                if covered - supported and len(accepted) < limit:
+                    accepted.append(row.candidate_id)
+                    supported.update(covered)
+    explicit_present = any(row.explicit_symbol_present for row in rows) if explicit_symbol else None
+    missing = tuple(facet for index, facet in enumerate(facets) if index not in supported)
+    signals = DecisionSignals(
+        len(rows),
+        top,
+        margin,
+        sum(row.agreement for row in rows),
+        eligibility,
+        explicit_symbol,
+        explicit_present,
+        tuple(sorted(hints - {hint for row in rows for hint in row.matched_hints})),
+        query_truncated,
+        sum(row.relevance.passage_truncated for row in rows),
+        sum(bool(row.warnings) for row in rows),
+        len(conflicts),
+        tuple(facet for index, facet in enumerate(facets) if index in supported),
+        missing,
+    )
+    if accepted and not missing:
+        return Decision(
+            "SUFFICIENT_EVIDENCE",
+            tuple(accepted),
+            (
+                Diagnostic(
+                    "SUPPORTED_FACETS",
+                    "all explicit question facets passed the calibrated criteria",
+                ),
+            ),
+            signals,
+        )
+    if accepted and len(facets) > 1 and missing:
+        return Decision(
+            "PARTIAL_EVIDENCE",
+            tuple(accepted),
+            (Diagnostic("MISSING_FACETS", "some explicit question facets lack verified support"),),
+            signals,
+        )
+    reasons = []
+    if not rows:
+        reasons.append(
+            Diagnostic("NO_CANDIDATES", "the resolved snapshot has no matching candidates")
+        )
+    if query_truncated:
+        reasons.append(Diagnostic("QUERY_TRUNCATED", "model input omitted part of the question"))
+    if explicit_present is False:
+        reasons.append(
+            Diagnostic("EXPLICIT_SYMBOL_MISSING", "the requested exact symbol is absent")
+        )
+    if conflicts:
+        reasons.append(
+            Diagnostic("POLARITY_UNRESOLVED", "relevant source text has unresolved polarity")
+        )
+    if signals.untrusted_passages:
+        reasons.append(
+            Diagnostic("UNTRUSTED_SOURCE", "one or more passages raised content warnings")
+        )
+    if signals.truncated_passages:
+        reasons.append(
+            Diagnostic("PASSAGE_TRUNCATED", "one or more passages exceeded the pair budget")
+        )
+    if not reasons or rows:
+        reasons.append(
+            Diagnostic("SUPPORT_BELOW_THRESHOLD", "no complete supported facet passed the policy")
+        )
+    return Decision("INSUFFICIENT_EVIDENCE", (), tuple(reasons), signals)

@@ -98,12 +98,14 @@ def weighted_rrf(
     return sorted(result, key=lambda item: (-item.score, item.chunk))
 
 
-def lexical_query(question: str) -> str:
+def lexical_query(question: str, *, truncate: bool = False) -> str:
     """Only quoted tokenizer-safe terms and fixed ORs enter the FTS grammar."""
     clauses = []
     count = 0
     for part in _QUOTED.findall(question):
         terms = _WORD.findall(part)
+        if truncate:
+            terms = [term[:128] for term in terms[: 32 - count]]
         count += len(terms)
         if count > 32 or any(len(term) > 128 for term in terms):
             raise InputError(
@@ -113,6 +115,8 @@ def lexical_query(question: str) -> str:
             clauses.append('"' + " ".join(terms) + '"')
         else:
             clauses.extend(f'"{term}"' for term in terms)
+        if truncate and count == 32:
+            break
     return " OR ".join(dict.fromkeys(clauses))
 
 

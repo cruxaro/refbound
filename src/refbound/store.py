@@ -1,7 +1,9 @@
 """Publish source occurrences and resolve exact bindings."""
 
+import json
+import re
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 from pathlib import Path
 
@@ -377,6 +379,28 @@ class SourceHeading:
 
 
 @dataclass(frozen=True)
+class CitationReference:
+    package: str
+    version: str
+    repository: str
+    commit: str
+    chunk_sha256: str
+    source_path: str
+    source_sha256: str
+    start_byte: int
+    end_byte: int
+    start_line: int
+    end_line: int
+    reference_id: str = ""
+
+    def fingerprint(self) -> str:
+        fields = asdict(self)
+        del fields["reference_id"]
+        payload = json.dumps(fields, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        return "refbound:c1:" + sha256(payload.encode("ascii")).hexdigest()
+
+
+@dataclass(frozen=True)
 class Citation:
     source_path: str
     source_sha256: str
@@ -387,6 +411,7 @@ class Citation:
     end_line: int
     quote: str
     citation_status: str = "verified"
+    reference: CitationReference | None = None
 
 
 def citations(
@@ -444,12 +469,109 @@ def citations(
             raise RefboundError("retrieval text disagrees with source provenance")
         if preferred == occurrence_id and not retrieved:
             preferred = None
+        ref = CitationReference(
+            scope.package,
+            exact_version(scope.package, scope.version).version_key,
+            scope.repository,
+            scope.commit,
+            digest,
+            path,
+            file_digest,
+            start,
+            end,
+            first,
+            last,
+        )
+        ref = replace(ref, reference_id=ref.fingerprint())
         retrieved.append(
-            Citation(path, file_digest, chain, start, end, first, last, chunk.decode("utf-8"))
+            Citation(
+                path,
+                file_digest,
+                chain,
+                start,
+                end,
+                first,
+                last,
+                chunk.decode("utf-8"),
+                reference=ref,
+            )
         )
     if not retrieved or preferred is not None:
         raise RefboundError("ranked chunk has no matching source occurrence")
     return count, tuple(retrieved)
+
+
+def verify_citation(
+    database: Path, package: str, version: str, ref: CitationReference, quote: str
+) -> Citation:
+    """Look up one logical reference and run the same validation as retrieval."""
+    target = exact_version(package, version)
+    if (
+        not all(
+            isinstance(value, str)
+            for value in (
+                ref.package,
+                ref.version,
+                ref.repository,
+                ref.commit,
+                ref.source_path,
+                ref.source_sha256,
+                ref.chunk_sha256,
+                ref.reference_id,
+                quote,
+            )
+        )
+        or (ref.package, ref.version) != (target.package, target.version_key)
+        or not re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", ref.commit)
+        or not re.fullmatch(r"[a-f0-9]{64}", ref.chunk_sha256)
+        or not re.fullmatch(r"[a-f0-9]{64}", ref.source_sha256)
+        or not safe_source_path(ref.source_path)
+        or len(ref.repository) > 161
+        or len(quote.encode("utf-8")) > Limits().chunk_bytes
+        or any(
+            type(value) is not int
+            for value in (
+                ref.start_byte,
+                ref.end_byte,
+                ref.start_line,
+                ref.end_line,
+            )
+        )
+        or not 0 <= ref.start_byte < ref.end_byte <= Limits().file_bytes
+        or not 1 <= ref.start_line <= ref.end_line <= Limits().file_bytes
+        or ref.reference_id != ref.fingerprint()
+    ):
+        raise RefboundError(
+            "citation reference fields, requested version, or reference ID disagree"
+        )
+
+    with connection(database) as db, transaction(db):
+        db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 8 * 1024 * 1024)
+        scope = lookup_version(db, target.package, target.version)
+        if scope is None or (scope.repository, scope.commit) != (ref.repository, ref.commit):
+            raise RefboundError("citation snapshot is missing or mismatches the requested binding")
+        row = db.execute(
+            """
+            SELECT o.id FROM source_files s JOIN occurrences o ON o.file_id = s.id
+            WHERE s.snapshot_id = ? AND o.snapshot_id = ? AND s.path = ?
+              AND o.start_byte = ? AND o.chunk_sha256 = ?
+            """,
+            (
+                scope.snapshot_id,
+                scope.snapshot_id,
+                ref.source_path,
+                ref.start_byte,
+                ref.chunk_sha256,
+            ),
+        ).fetchone()
+        if row is None:
+            raise RefboundError("citation occurrence is missing from the requested snapshot")
+        _, (verified,) = citations(db, scope, ref.chunk_sha256, 1, row[0])
+        if verified.reference != ref or verified.quote != quote:
+            raise RefboundError(
+                "citation fields or verbatim quote differ from the committed source"
+            )
+        return verified
 
 
 def _citation_headings(

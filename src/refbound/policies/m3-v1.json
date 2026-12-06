@@ -1,0 +1,22 @@
+{
+  "calibration_digest": "441b10730801257c9db69057968e015a435a82ed2bad8f3ce5f10b1765ad608e",
+  "decision_rules": "quality-and-overlap; explicit-symbol; exclude-truncation-warnings-conflicts; facet-coverage-v1",
+  "embedding_fingerprint": "4f5c4f8e43017cb4f382d026e4053e48825967f2af200774fe88a35af825b102",
+  "feature_version": "source-signals-v2",
+  "policy_schema_version": 1,
+  "reranker_artifact": "Xenova/ms-marco-MiniLM-L-6-v2",
+  "reranker_fingerprint": "f2754f85f959aacdfc7ae0c3a7f815afd359f33f9470ca9397961fa53c68f9e6",
+  "reranker_revision": "a09144355adeed5f58c8ed011d209bf8ee5a1fec",
+  "retrieval_fingerprint": "b107ae91cbd52ccb693dd30addb81778f0d23e6a75a6c7baedd65cd7ceae96fa",
+  "sample_counts": {
+    "full": 39,
+    "none": 29,
+    "partial": 16,
+    "unavailable": 2
+  },
+  "thresholds": {
+    "margin": 0.75,
+    "overlap": 0.7,
+    "score": 2.0
+  }
+}

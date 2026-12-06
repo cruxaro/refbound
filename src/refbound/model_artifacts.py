@@ -59,6 +59,32 @@ EMBEDDING = Model(
 )
 
 
+RERANKER = Model(
+    "Xenova/ms-marco-MiniLM-L-6-v2",
+    "Xenova/ms-marco-MiniLM-L-6-v2",
+    "a09144355adeed5f58c8ed011d209bf8ee5a1fec",
+    (
+        Artifact(
+            "onnx/model.onnx",
+            90992115,
+            "c623d0bcb99f4622beb413eaef00cfbe5db20df9f1dd982da4b4f26022881870",
+        ),
+        Artifact(
+            "config.json",
+            824,
+            "d827779a72d27ae68cf878a6fc2e954542663fe21ca515d9f4783fc96be2d37e",
+        ),
+        Artifact(
+            "special_tokens_map.json",
+            125,
+            "b6d346be366a7d1d48332dbc9fdf3bf8960b5d879522b7799ddba59e76237ee3",
+        ),
+        TOKENIZER,
+        TOKENIZER_CONFIG,
+    ),
+)
+
+
 def verify_file(path: Path, artifact: Artifact) -> None:
     try:
         if path.resolve() != path or not path.is_file() or path.stat().st_size != artifact.size:
@@ -82,9 +108,18 @@ def verify_model(model: Model, directory: Path) -> None:
     try:
         if directory.resolve() != directory:
             raise RefboundError("model directory must not be a symlink")
-        paths = {artifact.path.split("/")[0] for artifact in model.files}
-        if directory.is_dir() and any(path.name not in paths for path in directory.iterdir()):
-            raise RefboundError("unexpected file in the pinned model directory")
+        # Limit checks to the known parent directories, including nested ONNX weights.
+        allowed: dict[Path, set[str]] = {}
+        for artifact in model.files:
+            path = Path(artifact.path)
+            for part in (path, *path.parents):
+                if part != Path("."):
+                    allowed.setdefault(directory / part.parent, set()).add(part.name)
+        for parent, names in allowed.items():
+            if parent.resolve() != parent:
+                raise RefboundError("model asset directory must not be a symlink")
+            if parent.is_dir() and any(item.name not in names for item in parent.iterdir()):
+                raise RefboundError("unexpected file in the pinned model directory")
         for artifact in model.files:
             verify_file(directory / artifact.path, artifact)
     except (RefboundError, OSError) as error:

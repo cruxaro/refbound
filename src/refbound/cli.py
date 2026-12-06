@@ -12,10 +12,12 @@ from refbound.database import SCHEMA_VERSION, connection, initialize
 from refbound.embeddings import REPRESENTATION, ModelSettings, embedding_runtime
 from refbound.inputs import InputError, Limits, RefboundError
 from refbound.materialize import materialize
-from refbound.model_artifacts import EMBEDDING, provision
+from refbound.model_artifacts import EMBEDDING, RERANKER, provision
+from refbound.policy import DEFAULT_POLICY
 from refbound.ranking import RetrievalSettings
-from refbound.retrieval import query
-from refbound.store import ingest, inspect, list_versions
+from refbound.reranker import RERANKER_FINGERPRINT, RerankSettings, reranking_runtime
+from refbound.retrieval import TrustRun, query
+from refbound.store import CitationReference, ingest, inspect, list_versions, verify_citation
 
 _CONFIG_BYTES = 64 * 1024
 
@@ -26,6 +28,8 @@ class Settings:
     limits: Limits
     model: ModelSettings
     retrieval: RetrievalSettings
+    reranker: RerankSettings
+    policy: Path
 
 
 def _settings(args: argparse.Namespace) -> Settings:
@@ -33,6 +37,8 @@ def _settings(args: argparse.Namespace) -> Settings:
     limits = Limits()
     model = ModelSettings()
     retrieval = RetrievalSettings()
+    reranker = RerankSettings()
+    policy = DEFAULT_POLICY
     if args.config is not None:
         try:
             with args.config.open("rb") as file:
@@ -42,9 +48,9 @@ def _settings(args: argparse.Namespace) -> Settings:
             data = tomllib.loads(raw.decode("utf-8"))
         except (OSError, ValueError) as error:
             raise InputError(f"cannot read configuration: {error}") from error
-        if data.keys() - {"index", "limits", "model", "retrieval"}:
+        if data.keys() - {"index", "limits", "model", "retrieval", "reranker", "evidence"}:
             raise InputError(
-                "supported configuration tables are [index], [limits], [model], and [retrieval]"
+                "use [index], [limits], [model], [retrieval], [reranker], or [evidence]"
             )
         index = data.get("index", {})
         if not isinstance(index, dict) or index.keys() - {"path"}:
@@ -59,8 +65,25 @@ def _settings(args: argparse.Namespace) -> Settings:
             raise InputError("[limits] must be a TOML table")
         model_options = data.get("model", {})
         retrieval_options = data.get("retrieval", {})
-        if not isinstance(model_options, dict) or not isinstance(retrieval_options, dict):
-            raise InputError("[model] and [retrieval] must be TOML tables")
+        rerank_options = data.get("reranker", {})
+        evidence = data.get("evidence", {})
+        if not all(
+            isinstance(item, dict)
+            for item in (
+                model_options,
+                retrieval_options,
+                rerank_options,
+                evidence,
+            )
+        ):
+            raise InputError("[model], [retrieval], [reranker], and [evidence] must be TOML tables")
+        if evidence.keys() - {"policy"}:
+            raise InputError("[evidence] accepts only policy")
+        if "policy" in evidence:
+            selected = evidence["policy"]
+            if not isinstance(selected, str) or not selected or "\x00" in selected:
+                raise InputError("evidence.policy must be a nonempty path string")
+            policy = args.config.parent / Path(selected)
         if "root" in model_options:
             root = model_options["root"]
             if not isinstance(root, str) or not root or "\x00" in root:
@@ -70,11 +93,14 @@ def _settings(args: argparse.Namespace) -> Settings:
             limits = Limits(**overrides)
             model = ModelSettings(**model_options)
             retrieval = RetrievalSettings(**retrieval_options)
+            reranker = RerankSettings(**rerank_options)
         except TypeError as error:
             raise InputError(f"invalid configuration setting: {error}") from error
     if args.model_root is not None:
         model = ModelSettings(args.model_root, model.batch_size, model.threads)
-    return Settings(args.db if args.db is not None else database, limits, model, retrieval)
+    return Settings(
+        args.db if args.db is not None else database, limits, model, retrieval, reranker, policy
+    )
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -98,9 +124,10 @@ def _parser() -> argparse.ArgumentParser:
     index.add_argument("--version", required=True, help="exact PEP 440 version")
     commands.add_parser("list", help="list exact package bindings and commits")
     commands.add_parser("inspect", help="verify integrity and show snapshot statistics")
-    commands.add_parser(
+    models = commands.add_parser(
         "provision-model", help="explicitly download and verify the pinned CPU model"
     )
+    models.add_argument("kind", nargs="?", choices=("embedding", "reranker"), default="embedding")
     vectors = commands.add_parser(
         "build-vectors", help="activate vectors for one exact indexed version"
     )
@@ -114,7 +141,38 @@ def _parser() -> argparse.ArgumentParser:
     search.add_argument("--symbol")
     search.add_argument("--mode", choices=("bm25", "dense", "hybrid"), default="hybrid")
     search.add_argument("--limit", type=int)
+    search.add_argument(
+        "--retrieval-only", action="store_true", help="return the M2 candidate ranking"
+    )
+    search.add_argument(
+        "--policy", type=Path, help="select a compatible calibrated evidence policy"
+    )
+    search.add_argument("--diagnostic-candidates", action="store_true")
+    verify = commands.add_parser("verify-citation", help="verify one exported citation")
+    verify.add_argument("package")
+    verify.add_argument("--version", required=True)
+    verify.add_argument("citation", help="citation JSON file or - for stdin")
     return parser
+
+
+def _citation_input(name: str) -> tuple[CitationReference, str]:
+    try:
+        if name == "-":
+            raw = sys.stdin.buffer.read(524289)
+        else:
+            path = Path(name)
+            if not path.is_file():
+                raise InputError("citation input must be a regular JSON file or stdin")
+            with path.open("rb") as source:
+                raw = source.read(524289)
+        if len(raw) > 524288:
+            raise InputError("citation input exceeds 512 KiB")
+        supplied = json.loads(raw)
+        return CitationReference(**supplied["reference"]), supplied["quote"]
+    except (OSError, TypeError, ValueError, KeyError, RecursionError) as error:
+        raise InputError(
+            "provide an exported citation object with its reference and quote"
+        ) from error
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -137,15 +195,20 @@ def main(argv: list[str] | None = None) -> int:
             )
             result = asdict(binding)
         elif args.command == "provision-model":
+            manifest = RERANKER if args.kind == "reranker" else EMBEDDING
             try:
-                provision(EMBEDDING, settings.model.directory)
+                provision(manifest, settings.model.root.resolve() / args.kind)
             except RefboundError as error:
                 raise RefboundError(f"{error}; retry with a clean --model-root") from error
             result = {
-                "artifact_revision": EMBEDDING.revision,
-                "files": len(EMBEDDING.files),
-                "representation_fingerprint": REPRESENTATION.fingerprint(),
+                "artifact_revision": manifest.revision,
+                "files": len(manifest.files),
+                "representation_fingerprint": (
+                    RERANKER_FINGERPRINT if manifest is RERANKER else REPRESENTATION.fingerprint()
+                ),
             }
+            if manifest is RERANKER:
+                result["reranker_fingerprint"] = RERANKER_FINGERPRINT
         elif args.command == "build-vectors":
             with embedding_runtime(settings.model) as embedder:
                 result = asdict(
@@ -158,7 +221,25 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 )
         elif args.command == "query":
-            with embedding_runtime(settings.model) as embedder:
+            retrieval_only = args.retrieval_only or args.mode != "hybrid"
+            if retrieval_only and (args.policy is not None or args.diagnostic_candidates):
+                raise InputError(
+                    "select hybrid evidence mode for a policy or diagnostic candidates"
+                )
+            with (
+                embedding_runtime(settings.model) as embedder,
+                reranking_runtime(settings.model.root, settings.reranker) as reranker,
+            ):
+                trust = (
+                    None
+                    if retrieval_only
+                    else TrustRun(
+                        reranker.score,
+                        settings.reranker,
+                        args.policy or settings.policy,
+                        args.diagnostic_candidates,
+                    )
+                )
                 response = query(
                     db_path,
                     args.package,
@@ -170,9 +251,29 @@ def main(argv: list[str] | None = None) -> int:
                     result_limit=args.limit,
                     settings=settings.retrieval,
                     embed_query=lambda raw: embedder.embed([raw], query=True)[0],
+                    trust=trust,
                 )
             result = asdict(response)
             if response.verdict == "RETRIEVAL_UNAVAILABLE":
+                exit_code = 1
+        elif args.command == "verify-citation":
+            try:
+                ref, quote = _citation_input(args.citation)
+                citation = verify_citation(db_path, args.package, args.version, ref, quote)
+                result = {"citation_status": "verified", "citation": asdict(citation)}
+            except InputError as error:
+                result = {
+                    "citation_status": "invalid",
+                    "diagnostics": [
+                        {"code": "CITATION_INPUT_INVALID", "message": str(error)[:500]}
+                    ],
+                }
+                exit_code = 2
+            except (RefboundError, OSError, UnicodeError, sqlite3.Error) as error:
+                result = {
+                    "citation_status": "invalid",
+                    "diagnostics": [{"code": "CITATION_INVALID", "message": str(error)[:500]}],
+                }
                 exit_code = 1
         else:
             with connection(db_path) as db:

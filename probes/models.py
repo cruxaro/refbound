@@ -14,9 +14,7 @@ from time import perf_counter
 
 from refbound.model_artifacts import (
     EMBEDDING,
-    TOKENIZER,
-    TOKENIZER_CONFIG,
-    Artifact,
+    RERANKER,
     Model,
     provision,
     verify_file,
@@ -28,30 +26,7 @@ SAMPLES = 20
 
 MODELS = {
     "embedding": EMBEDDING,
-    "reranker": Model(
-        "Xenova/ms-marco-MiniLM-L-6-v2",
-        "Xenova/ms-marco-MiniLM-L-6-v2",
-        "a09144355adeed5f58c8ed011d209bf8ee5a1fec",
-        (
-            Artifact(
-                "onnx/model.onnx",
-                90992115,
-                "c623d0bcb99f4622beb413eaef00cfbe5db20df9f1dd982da4b4f26022881870",
-            ),
-            Artifact(
-                "config.json",
-                824,
-                "d827779a72d27ae68cf878a6fc2e954542663fe21ca515d9f4783fc96be2d37e",
-            ),
-            Artifact(
-                "special_tokens_map.json",
-                125,
-                "b6d346be366a7d1d48332dbc9fdf3bf8960b5d879522b7799ddba59e76237ee3",
-            ),
-            TOKENIZER,
-            TOKENIZER_CONFIG,
-        ),
-    ),
+    "reranker": RERANKER,
 }
 
 

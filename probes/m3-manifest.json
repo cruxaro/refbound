@@ -1,0 +1,42 @@
+{
+  "calibration": {
+    "count": 86,
+    "groups": [
+      "adversarial",
+      "archive",
+      "encoding",
+      "httpx-app-removal",
+      "httpx-authentication",
+      "httpx-environment",
+      "httpx-event-hooks",
+      "httpx-pool",
+      "httpx-proxy",
+      "httpx-ssl",
+      "httpx-timeouts",
+      "httpx-transport",
+      "journal",
+      "pipeline",
+      "quota",
+      "retention",
+      "retry",
+      "sealing",
+      "workers"
+    ],
+    "sha256": "441b10730801257c9db69057968e015a435a82ed2bad8f3ce5f10b1765ad608e"
+  },
+  "held_out": {
+    "count": 43,
+    "groups": [
+      "alerts",
+      "clock",
+      "directory",
+      "filters",
+      "httpx-async",
+      "httpx-http2",
+      "mirror",
+      "pagination",
+      "records"
+    ],
+    "sha256": "f808dc8840bcfe036d25fb07a3ef905e83dddbbe728e5a26247d913f3d213a4e"
+  }
+}

@@ -26,9 +26,10 @@ Before returning evidence, validate its snapshot membership, digest and byte spa
 | --- | --- |
 | `SUFFICIENT_EVIDENCE` | Validated evidence supports the requested scope and covers the expected facets under calibrated criteria. |
 | `PARTIAL_EVIDENCE` | Validated evidence supports some facets. Return missing facets or reason codes. |
-| `INSUFFICIENT_EVIDENCE` | The target resolved but evidence could not pass provenance or sufficiency checks. |
+| `INSUFFICIENT_EVIDENCE` | The target resolved and the evidence policy found inadequate support, including an empty candidate set. |
 | `VERSION_UNAVAILABLE` | No supported exact target or usable snapshot is available. |
 | `VERSION_AMBIGUOUS` | The supplied context cannot identify one exact target. |
+| `RETRIEVAL_UNAVAILABLE` | An operational failure prevented verification or ranking. The response carries a diagnostic and no accepted evidence. |
 
 Citation integrity verifies quote bytes and provenance. Semantic entailment assesses whether evidence supports a particular claim. A valid citation alone establishes neither entailment nor completeness.
 
