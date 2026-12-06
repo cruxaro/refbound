@@ -4,12 +4,19 @@ build-backend = "uv_build"
 
 [project]
 name = "refbound"
-version = "0.0.0"
-description = "Local, version-aware documentation evidence"
+version = "0.1.0"
+description = "Exact-version documentation evidence and static Python API comparison"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 license = "Apache-2.0"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Operating System :: MacOS :: MacOS X",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3.12",
+]
 dependencies = [
     "fastembed",
     "griffe",
@@ -22,6 +29,9 @@ dependencies = [
 
 [project.scripts]
 refbound = "refbound.cli:main"
+
+[tool.uv.build-backend]
+source-include = ["CHANGELOG.md", "docs/assets/**"]
 
 [dependency-groups]
 dev = ["mypy", "pytest", "ruff"]

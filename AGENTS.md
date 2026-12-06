@@ -1,7 +1,7 @@
 # Refbound engineering instructions
 
 - Work only in this repository. Preserve existing changes. Keep the GitHub repository private.
-- M5 covers the local CLI and read-only MCP over stdio. Keep the M3 policy and evaluation split frozen. Defer held-out evaluation, release publication and generation. Do not add placeholder modules.
+- M6 covers final evaluation, security hardening and private v0.1.0 release preparation. Require independent human review before held-out inference. Keep the original labels, split and policy for audit. Do not publish or add major features.
 - A request for a specific version must never silently return evidence from another version. Apply scope before ranking and validate provenance before returning evidence.
 - Use Python 3.12, uv and the committed lockfile. Follow the architecture in [SPEC.md](SPEC.md) and security requirements in [SECURITY.md](SECURITY.md).
 - Fetch library API documentation with Context7 when changing library integrations. Resolve the library ID first, then query the relevant API. If Context7 is unavailable, record the failure and verify against primary docs or the locked source.

@@ -145,6 +145,14 @@ _CONTRACTS = {
 _VALIDATORS = {name: Draft202012Validator(contract[1]) for name, contract in _CONTRACTS.items()}
 
 
+def _decode_frame(line: bytes) -> str:
+    try:
+        return line.decode("utf-8")
+    except UnicodeDecodeError:
+        # Let the SDK handle a malformed frame without substituting source characters.
+        return "{\n"
+
+
 class _BoundedInput(anyio.AsyncFile[str]):
     """Bound frames before the SDK decodes them, and let pipe cancellation unblock reads."""
 
@@ -154,7 +162,7 @@ class _BoundedInput(anyio.AsyncFile[str]):
             while line := sys.stdin.buffer.readline(_FRAME_BYTES + 1):
                 if len(line) > _FRAME_BYTES:
                     return
-                yield line.decode("utf-8", "replace")
+                yield _decode_frame(line)
             return
         loop = asyncio.get_running_loop()
         reader = asyncio.StreamReader(limit=_FRAME_BYTES - 1)
@@ -164,7 +172,7 @@ class _BoundedInput(anyio.AsyncFile[str]):
             )
             try:
                 while line := await reader.readline():
-                    yield line.decode("utf-8", "replace")
+                    yield _decode_frame(line)
             except ValueError:
                 # StreamReader discarded an over-limit frame. Close the connection.
                 return

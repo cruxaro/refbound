@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" role="img" aria-labelledby="title">
+  <title id="title">Refbound stacked documents</title>
+  <rect x="2" y="2" width="60" height="60" rx="13" fill="#FFF5EB"/>
+  <g stroke="#111111" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="12" y="18" width="30" height="36" rx="4" fill="#FFF5EB"/>
+    <rect x="17" y="12" width="31" height="36" rx="4" fill="#FFFFFF"/>
+    <path d="M24 22h17M24 29h15M24 36h7" fill="none"/>
+  </g>
+  <circle cx="46" cy="45" r="10.5" fill="#FF701A" stroke="#FFF5EB" stroke-width="2"/>
+  <path d="m42 45 3 3 5-6" fill="none" stroke="#111111" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

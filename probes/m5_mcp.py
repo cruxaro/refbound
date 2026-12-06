@@ -132,7 +132,9 @@ def _fixture(work: Path) -> Path:
     return database
 
 
-async def measure(work: Path, database: Path, models: Path, actual: bool) -> dict[str, Any]:
+async def measure(
+    work: Path, database: Path, models: Path, actual: bool, rounds: int | None = None
+) -> dict[str, Any]:
     before = sha256(database.read_bytes()).digest()
     package, old, new, symbol = (
         ("httpx", *_VERSIONS, "httpx.Client")
@@ -222,9 +224,9 @@ async def measure(work: Path, database: Path, models: Path, actual: bool) -> dic
                         "query_evidence", {**scope, "query": _UNANSWERABLE}, "abstention"
                     )
                     assert abstain["verdict"] == "INSUFFICIENT_EVIDENCE" and not abstain["evidence"]
-                    passes = 5
+                    passes = rounds or 5
                 else:
-                    passes = 18
+                    passes = rounds or 18
                 for _ in range(passes):
                     inventory = await call("list_versions", {"package": package})
                     assert len(inventory["versions"]) == 2
@@ -307,13 +309,17 @@ def main() -> None:
     parser.add_argument("work", type=Path)
     parser.add_argument("--httpx-index", type=Path)
     parser.add_argument("--model-root", type=Path)
+    parser.add_argument("--rounds", type=int, help="number of mixed rounds, from 1 to 60")
     args = parser.parse_args()
     if (args.httpx_index is None) != (args.model_root is None):
         parser.error("provide --httpx-index and --model-root together")
+    if args.rounds is not None and not 1 <= args.rounds <= 60:
+        parser.error("provide 1 to 60 mixed rounds")
     actual = args.httpx_index is not None
     db = args.httpx_index or _fixture(args.work)
     root = args.model_root or args.work / "models"
-    print(json.dumps(asyncio.run(measure(args.work, db, root, actual)), indent=2, sort_keys=True))
+    output = asyncio.run(measure(args.work, db, root, actual, args.rounds))
+    print(json.dumps(output, indent=2, sort_keys=True))
 
 
 if __name__ == "__main__":

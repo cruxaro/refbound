@@ -11,6 +11,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: "0.13.13"
@@ -22,3 +24,15 @@ jobs:
       - run: uv run --locked --offline ruff format --check .
       - run: uv run --locked --offline mypy
       - run: uv run --locked --offline pytest
+      - name: Verify private distributions in an isolated Linux environment
+        run: |
+          scratch="$(mktemp -d)"
+          uv export --locked --no-dev --no-emit-project --output-file "$scratch/requirements.txt"
+          uv build --offline --out-dir "$scratch/dist"
+          uv venv --offline --python 3.12.16 "$scratch/venv"
+          python="$scratch/venv/bin/python"
+          uv pip sync --offline --require-hashes --python "$python" "$scratch/requirements.txt"
+          uv pip install --offline --no-deps --python "$python" "$scratch"/dist/*.whl
+          cd "$scratch"
+          "$python" "$GITHUB_WORKSPACE/probes/m6_package.py" "$scratch/install-check" \
+            --dist "$scratch/dist"

@@ -8,6 +8,7 @@ import subprocess
 import sys
 from collections.abc import Iterator
 from hashlib import sha256
+from importlib.metadata import version as package_version
 from pathlib import Path
 from typing import Any
 
@@ -120,7 +121,10 @@ def test_sdk_discovery_strict_contract_and_repeated_shutdown(
         async with _client(prepared, fake=False, mode=mode) as client:
             assert client.protocol_version == protocol
             assert client.server_info is not None
-            assert (client.server_info.name, client.server_info.version) == ("refbound", "0.0.0")
+            assert (client.server_info.name, client.server_info.version) == (
+                "refbound",
+                package_version("refbound"),
+            )
             assert client.server_capabilities.tools is not None
             tools = {item.name: item for item in (await client.list_tools()).tools}
             assert set(tools) == {
@@ -415,8 +419,10 @@ def raw_server(prepared: Path) -> Iterator[subprocess.Popen[bytes]]:
                 process.kill()
 
 
+@pytest.mark.parametrize("malformed_utf8", [False, True])
 def test_protocol_stdout_bad_json_and_oversized_frame_eof(
     raw_server: subprocess.Popen[bytes],
+    malformed_utf8: bool,
 ) -> None:
     init = {
         "jsonrpc": "2.0",
@@ -429,10 +435,14 @@ def test_protocol_stdout_bad_json_and_oversized_frame_eof(
         },
     }
     line = json.dumps(init).encode() + b"\n"
-    out, _ = raw_server.communicate(b"{malformed\n" + line + b"x" * (512 * 1024 + 16), timeout=8)
+    bad = b"{malformed\n"
+    if malformed_utf8:
+        bad = line.replace(b'"id": 1', b'"id": 777').replace(b"integration", b"integ\xffration")
+    out, _ = raw_server.communicate(bad + line + b"x" * (512 * 1024 + 16), timeout=8)
     assert raw_server.returncode == 0
     messages = [json.loads(row) for row in out.splitlines()]
     assert any(message.get("id") == 1 and "result" in message for message in messages)
+    assert not any(message.get("id") == 777 and "result" in message for message in messages)
 
 
 def test_signal_shuts_down_idle_stdio(raw_server: subprocess.Popen[bytes]) -> None:
@@ -475,5 +485,5 @@ def test_cli_configuration_and_version(tmp_path: Path) -> None:
     assert invalid.returncode == 2 and not invalid.stdout
     assert (
         subprocess.check_output([sys.executable, "-m", "refbound", "--version"]).strip()
-        == b"refbound 0.0.0"
+        == f"refbound {package_version('refbound')}".encode()
     )
