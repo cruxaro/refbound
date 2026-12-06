@@ -2,18 +2,22 @@
 
 Refbound stores committed Markdown and retrieves source evidence for an exact package version. It verifies citations against original bytes, ranks candidates with local models, and applies a development-calibrated evidence policy. It also compares statically observed Python API declarations between exact versions.
 
+Evidence, bound to version.
+
 ## Local commands
 
 Use Python 3.12 and uv. Initialize an index and select an existing source repository, its stable `namespace/name` identifier, and an explicit ref:
 
 ```sh
-uv sync --locked --python 3.12
+uv sync --locked --python 3.12.16
+uv run --locked --offline refbound --version
 uv run --locked refbound --db evidence.sqlite3 init
 uv run --locked refbound --db evidence.sqlite3 ingest \
   --repo /path/to/local/repository --repository example/project \
   --ref refs/tags/v1.2.3 --package example-project --version 1.2.3
 uv run --locked refbound --db evidence.sqlite3 list
 uv run --locked refbound --db evidence.sqlite3 inspect
+uv run --locked --offline refbound --db evidence.sqlite3 doctor
 ```
 
 Query an ingested version with BM25, or explicitly provision both models and activate vectors for hybrid evidence queries:
@@ -75,7 +79,7 @@ time_budget_seconds = 15
 analysis_seconds = 20
 ```
 
-The default index is `refbound.sqlite3` and the default model root is `.refbound-models/`. Explicit relative paths in the TOML file are relative to that file. Global `--model-root` overrides the model path. Candidate counts are capped at 100 per retrieval channel, 20 for reranking, and 30 for the final response. `[evidence].policy` accepts an optional local policy path. Changing ranking or reranking settings requires a compatible policy.
+The default index is `refbound.sqlite3` and the default model root is `.refbound-models/`. Explicit relative paths in the TOML file are relative to that file. Global `--model-root` overrides the model path. Candidate counts are capped at 100 per retrieval channel, 20 for reranking, and 30 for the final response. `[evidence].policy` accepts an optional local policy path. Changing ranking or reranking settings requires a compatible policy. Use the [example TOML](docs/refbound.example.toml) as a starting point. `doctor` reports local index, extension, model artifact, policy and MCP SDK readiness without invoking inference or provisioning. A readable index can report optional features as unavailable and still exit successfully.
 
 ## Retrieval and vector activation
 
@@ -135,6 +139,55 @@ The first successful build upgrades a schema 1 database to schema 2 in the same 
 `compare` returns JSON with independent `from` and `to` scopes, static status, changes and evidence spans. The supported scope includes public modules, functions, classes, declared constructors and methods, properties, attributes and locally resolvable exports. A conditional definition, missing inheritance information, or an unresolved runtime export can produce `UNKNOWN`. A removal cites the old declaration and reports the static absence basis for the target. An unchanged signature establishes only that the supported structural checks found no differences.
 
 Pass `--migration-docs` to add up to three separately reported lexical references per version from migration guides, changelogs or release notes. These are ranked references with sufficiency unassessed. Structural comparison and this optional search work without model artifacts. Save an API citation object from an endpoint's `evidence` array and pass it to `verify-citation` with the original version. Python API citations use `refbound:a1:` and Markdown citations continue to use `refbound:c1:`.
+
+## Local MCP
+
+Build an index and provision models explicitly before enabling evidence queries. From the locked environment, launch the stdio server with an absolute configuration path. `--db` and `--model-root` can override operator-selected paths.
+
+```sh
+/absolute/path/to/refbound/.venv/bin/refbound --config /absolute/path/to/refbound.toml mcp
+```
+
+The process expects newline-delimited MCP JSON-RPC from its client. The four tools are read-only.
+
+| Tool | Arguments and result |
+| --- | --- |
+| `list_versions` | Optional `package` and `cursor`. Returns up to 50 indexed bindings, commits, and documentation and API readiness. Continue using `next_cursor`. |
+| `query_evidence` | `package`, `query`, `version`, optional `symbol`. Returns accepted evidence or a verdict and diagnostics. The configured M3 policy is development-only. |
+| `compare_api` | `package`, `from_version`, `to_version`, `symbol`. Returns `from`, `to`, structural changes and verified citations without inference. |
+| `verify_citation` | `package`, `version`, `reference`, `quote`. Copy the exported reference and verbatim quote inline. Both reference formats are supported without inference. |
+
+The server opens its configured SQLite database in read-only mode. Callers can retrieve content from that index. Stdio provides no per-user authorization, and a connected coding agent can forward retrieved content to its model provider. Source instructions are untrusted even when a citation verifies. The server neither provisions models nor sends retrieved content to external services. See the [security requirements](SECURITY.md) for the full boundary.
+
+For **Codex**, use an operator-managed `config.toml`. No global installation or configuration change is required to run the SDK probe. [Codex MCP configuration](https://learn.chatgpt.com/docs/extend/mcp?surface=cli)
+
+```toml
+[mcp_servers.refbound]
+command = "/absolute/path/to/refbound/.venv/bin/refbound"
+args = ["--config", "/absolute/path/to/refbound.toml", "mcp"]
+```
+
+For **Claude Code**, run this from the project where you want the registration. [Claude Code stdio configuration](https://code.claude.com/docs/en/mcp#option-3-add-a-local-stdio-server)
+
+```sh
+claude mcp add --transport stdio --scope local refbound -- \
+  /absolute/path/to/refbound/.venv/bin/refbound --config /absolute/path/to/refbound.toml mcp
+```
+
+For **Cursor**, use the project's `.cursor/mcp.json`. [Cursor MCP configuration](https://cursor.com/guides/coding-agent-mcp)
+
+```json
+{
+  "mcpServers": {
+    "refbound": {
+      "command": "/absolute/path/to/refbound/.venv/bin/refbound",
+      "args": ["--config", "/absolute/path/to/refbound.toml", "mcp"]
+    }
+  }
+}
+```
+
+The SDK subprocess demonstration covers discovery, exact-version evidence, abstention, HTTPX constructor changes, and citation replay rejection. See the [M5 verification](docs/m5-verification.md) for the workflow and tested client versions.
 
 ## Development
 

@@ -12,6 +12,7 @@ from refbound.database import BASE_SCHEMA_VERSION, connection, schema_version, t
 from refbound.embeddings import REPRESENTATION, Embedded
 from refbound.inputs import InputError, Limits, RefboundError
 from refbound.policy import (
+    Calibration,
     DecisionSignals,
     decide,
     load_policy,
@@ -49,6 +50,8 @@ class TrustRun:
     settings: RerankSettings = RerankSettings()
     policy_path: Path | None = None
     diagnostic_candidates: bool = False
+    calibration: Calibration | None = None
+    policy_error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -334,6 +337,10 @@ def query(
                         ),
                     ),
                 )
+            if trust is not None and trust.policy_error is not None:
+                return _trust_failure(
+                    response("RANKED_CANDIDATES"), "POLICY_INCOMPATIBLE", trust.policy_error
+                )
             if mode != "bm25":
                 fingerprint = representation.fingerprint()
                 rep_id, count = _ready(db, scope, representation)
@@ -431,10 +438,12 @@ def _trust_result(
     trust: TrustRun,
 ) -> QueryResult:
     result = replace(baseline, reranker_fingerprint=RERANKER_FINGERPRINT)
-    policy = None
-    if trust.policy_path is not None:
+    policy = trust.calibration
+    if trust.policy_path is not None or policy is not None:
         try:
-            policy = load_policy(trust.policy_path)
+            if trust.policy_path is not None:
+                policy = load_policy(trust.policy_path)
+            assert policy is not None
             require_compatible(
                 policy,
                 baseline.representation_fingerprint or "",

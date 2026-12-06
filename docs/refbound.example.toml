@@ -1,0 +1,16 @@
+[index]
+path = "refbound.sqlite3"
+
+[model]
+root = ".refbound-models"
+batch_size = 8
+threads = 1
+
+[reranker]
+candidate_limit = 20
+batch_size = 4
+threads = 1
+time_budget_seconds = 15
+
+[api]
+analysis_seconds = 20

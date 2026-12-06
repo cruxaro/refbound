@@ -92,6 +92,8 @@ def connection(path: Path, mode: Literal["ro", "rw", "rwc"] = "ro") -> Iterator[
         if mode != "rwc" and version < BASE_SCHEMA_VERSION:
             raise RefboundError(f"database schema {version} requires init before use")
         _load_vec(db)
+        if mode == "ro":
+            db.execute("PRAGMA query_only = ON")
         yield db
     finally:
         db.close()

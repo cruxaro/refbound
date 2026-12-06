@@ -1,14 +1,18 @@
 """Local index, model, and retrieval commands."""
 
 import argparse
+import asyncio
 import json
+import os
 import sqlite3
 import sys
 import tomllib
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
+from importlib.metadata import version
 from pathlib import Path
 
-from refbound.api_store import ApiLimits, ApiReference, build_api, verify_api_citation
+from refbound.api_store import ApiLimits, build_api
+from refbound.application import Reference, citation_input, compare_index, query_index, verify_index
 from refbound.database import connection, initialize, schema_version
 from refbound.embeddings import REPRESENTATION, ModelSettings, embedding_runtime
 from refbound.inputs import InputError, Limits, RefboundError
@@ -18,7 +22,7 @@ from refbound.policy import DEFAULT_POLICY
 from refbound.ranking import RetrievalSettings, symbol_score
 from refbound.reranker import RERANKER_FINGERPRINT, RerankSettings, reranking_runtime
 from refbound.retrieval import TrustRun, query
-from refbound.store import CitationReference, ingest, inspect, list_versions, verify_citation
+from refbound.store import ingest, inspect, list_versions
 
 _CONFIG_BYTES = 64 * 1024
 
@@ -127,6 +131,7 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="refbound", description="Manage local documentation evidence"
     )
+    parser.add_argument("--version", action="version", version=f"refbound {version('refbound')}")
     parser.add_argument("--config", type=Path, help="local TOML configuration")
     parser.add_argument(
         "--model-root", type=Path, help="local directory for provisioned model files"
@@ -145,6 +150,8 @@ def _parser() -> argparse.ArgumentParser:
     index.add_argument("--version", required=True, help="exact PEP 440 version")
     commands.add_parser("list", help="list exact package bindings and commits")
     commands.add_parser("inspect", help="verify integrity and show snapshot statistics")
+    commands.add_parser("doctor", help="report offline index, model, policy and MCP readiness")
+    commands.add_parser("mcp", help="serve read-only evidence and API tools over stdio")
     models = commands.add_parser(
         "provision-model", help="explicitly download and verify the pinned CPU model"
     )
@@ -195,7 +202,7 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _citation_input(name: str) -> tuple[CitationReference | ApiReference, str]:
+def _citation_input(name: str) -> tuple[Reference, str]:
     try:
         if name == "-":
             raw = sys.stdin.buffer.read(524289)
@@ -208,14 +215,7 @@ def _citation_input(name: str) -> tuple[CitationReference | ApiReference, str]:
         if len(raw) > 524288:
             raise InputError("citation input exceeds 512 KiB")
         supplied = json.loads(raw)
-        reference = supplied["reference"]
-        identifier = reference.get("reference_id", "")
-        constructor = (
-            ApiReference
-            if isinstance(identifier, str) and identifier.startswith("refbound:a1:")
-            else CitationReference
-        )
-        return constructor(**reference), supplied["quote"]
+        return citation_input(supplied["reference"], supplied["quote"])
     except (OSError, TypeError, ValueError, KeyError, AttributeError, RecursionError) as error:
         raise InputError(
             "provide an exported citation object with its reference and quote"
@@ -268,7 +268,37 @@ def main(argv: list[str] | None = None) -> int:
     try:
         settings = _settings(args)
         db_path = settings.database
-        if args.command == "init":
+        if args.command == "mcp":
+            os.environ["OTEL_SDK_DISABLED"] = "true"
+            for signal_type in ("TRACES", "METRICS", "LOGS"):
+                os.environ[f"OTEL_{signal_type}_EXPORTER"] = "none"
+            try:
+                from refbound.mcp_server import serve
+            except ImportError as error:
+                raise RefboundError("MCP SDK unavailable; run uv sync --locked") from error
+
+            try:
+                asyncio.run(
+                    serve(
+                        db_path.resolve(),
+                        replace(settings.model, root=settings.model.root.resolve()),
+                        settings.policy.resolve(),
+                        settings.retrieval,
+                        settings.reranker,
+                    )
+                )
+            except asyncio.CancelledError:
+                pass  # SIGTERM requested an orderly stdio shutdown.
+            return 0
+        if args.command == "doctor":
+            from refbound.doctor import doctor
+
+            result = doctor(
+                db_path, settings.model, settings.policy, settings.retrieval, settings.reranker
+            )
+            if result["database"]["status"] != "ready":
+                exit_code = 1
+        elif args.command == "init":
             mode = initialize(db_path, api=args.api)
             with connection(db_path) as db:
                 result = {"schema_version": schema_version(db), "journal_mode": mode}
@@ -329,18 +359,18 @@ def main(argv: list[str] | None = None) -> int:
                         args.diagnostic_candidates,
                     )
                 )
-                response = query(
+                response = query_index(
                     db_path,
                     args.package,
                     args.question,
-                    pin=args.version,
+                    lambda raw: embedder.embed([raw], query=True)[0],
+                    settings.retrieval,
+                    trust,
+                    version=args.version,
                     lockfile=args.lockfile,
                     symbol=args.symbol,
                     mode=args.mode,
-                    result_limit=args.limit,
-                    settings=settings.retrieval,
-                    embed_query=lambda raw: embedder.embed([raw], query=True)[0],
-                    trust=trust,
+                    limit=args.limit,
                 )
             result = asdict(response)
             if response.verdict == "RETRIEVAL_UNAVAILABLE":
@@ -362,12 +392,9 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
         elif args.command == "compare":
-            from refbound.api_compare import compare
-
-            report = compare(db_path, args.package, args.from_version, args.to_version, args.symbol)
-            result = asdict(report)
-            result["from"] = result.pop("before")
-            result["to"] = result.pop("after")
+            report, result = compare_index(
+                db_path, args.package, args.from_version, args.to_version, args.symbol
+            )
             if args.migration_docs:
                 names = [report.symbol.rsplit(".", 1)[-1]]
                 names.extend(
@@ -393,12 +420,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "verify-citation":
             try:
                 ref, quote = _citation_input(args.citation)
-                citation = (
-                    verify_api_citation(db_path, args.package, args.version, ref, quote)
-                    if isinstance(ref, ApiReference)
-                    else verify_citation(db_path, args.package, args.version, ref, quote)
-                )
-                result = {"citation_status": "verified", "citation": asdict(citation)}
+                result = verify_index(db_path, args.package, args.version, ref, quote)
             except InputError as error:
                 result = {
                     "citation_status": "invalid",

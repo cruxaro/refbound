@@ -1,7 +1,7 @@
 # Refbound engineering instructions
 
 - Work only in this repository. Preserve existing changes. Keep the GitHub repository private.
-- M4 covers static Python API snapshots, version-scoped structural comparisons and verified API citations. Keep the M3 policy and evaluation split frozen. Defer MCP tools and generation. Do not add placeholder modules.
+- M5 covers the local CLI and read-only MCP over stdio. Keep the M3 policy and evaluation split frozen. Defer held-out evaluation, release publication and generation. Do not add placeholder modules.
 - A request for a specific version must never silently return evidence from another version. Apply scope before ranking and validate provenance before returning evidence.
 - Use Python 3.12, uv and the committed lockfile. Follow the architecture in [SPEC.md](SPEC.md) and security requirements in [SECURITY.md](SECURITY.md).
 - Fetch library API documentation with Context7 when changing library integrations. Resolve the library ID first, then query the relevant API. If Context7 is unavailable, record the failure and verify against primary docs or the locked source.

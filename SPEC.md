@@ -41,16 +41,18 @@ Structural change labels include `SYMBOL_ADDED`, `SYMBOL_REMOVED`, `SYMBOL_KIND_
 
 Citation integrity verifies quote bytes and provenance. Semantic entailment assesses whether evidence supports a particular claim. A valid citation alone establishes neither entailment nor completeness.
 
-## Proposed interfaces
+## Local interfaces
 
-Use argparse and local TOML configuration for index path, limits and model settings. `refbound query PACKAGE QUESTION [--version VERSION] [--lockfile PATH] [--symbol NAME]` emits the structured response as JSON. `refbound compare PACKAGE FROM TO SYMBOL` emits change labels and evidence with independent version scopes. Exit 0 for completed lookups, including abstention. Reserve 2 for invalid CLI input and 1 for operational failures. `refbound mcp` starts the official SDK over stdio.
+Use argparse and local TOML configuration for index path, limits and model settings. `refbound query PACKAGE QUESTION [--version VERSION] [--lockfile PATH] [--symbol NAME]` emits the structured response as JSON. `refbound compare PACKAGE FROM TO SYMBOL` emits structural changes and evidence with independent version scopes. `doctor` reports local readiness. Exit 0 for completed lookups, including abstention. Reserve 2 for invalid CLI input and 1 for operational failures. `refbound mcp` serves the official Python SDK over stdio. Paths and trust settings come from operator configuration at startup.
 
-Proposed read-only MCP JSON schemas (required fields unmarked, `?` optional; all fields strings unless noted; reject unknown fields):
+The server advertises four tools with strict JSON input schemas. Required arguments appear without `?`. Strings and inline citation objects are bounded. Tool responses carry structured content and equivalent JSON text for clients that consume text.
 
-- `query_evidence({package, query, version, symbol?}) -> {schema_version, scope?, verdict, reasons[], evidence[]}`
-- `compare_api({package, from_version, to_version, symbol}) -> {schema_version, from: EvidenceResponse, to: EvidenceResponse, labels: string[]}`
+- `list_versions({package?, cursor?})` returns `response_schema_version`, `database_schema_version`, up to 50 `versions`, and a nullable `next_cursor`. Entries carry package, version, repository, commit, and documentation and API snapshot status. Inventory does not infer an installed version.
+- `query_evidence({package, query, version, symbol?})` returns the CLI hybrid evidence response, including requested and resolved scope, verdict, diagnostics, evidence, decision signals, model and policy fingerprints, and development calibration scope when applied. Accepted evidence carries verified occurrence citations, original channel ranks, reranker score and warnings. Unresolved or insufficient scopes return no accepted evidence. Caller-selected paths, model parameters and candidate diagnostics are unavailable.
+- `compare_api({package, from_version, to_version, symbol})` returns the M4 comparison response. Its top-level fields include `schema_version`, `database_schema_version`, `requested_package`, `symbol`, `from`, `to`, `changes` and `diagnostics`. Endpoints independently carry requested version, optional resolved scope, status, completeness, import package, analyzer, symbol, verified evidence, diagnostics, issues and absence basis. Each change carries its label, impact, subject, before and after values, and basis. Structural release comparisons do not run inference.
+- `verify_citation({package, version, reference, quote})` accepts inline `refbound:c1:` and `refbound:a1:` reference objects and returns `response_schema_version`, `citation_status` and either a verified `citation` or diagnostics. The tool checks the original version and verbatim bytes without inference.
 
-`EvidenceResponse` is the output of `query_evidence`. `scope` holds package, version and commit. Each evidence object includes scope, original path, headings, byte and line spans, verbatim quote, citation status and rank details. Unresolved scopes return an empty evidence array.
+The SDK negotiates the MCP wire protocol independently of Refbound's package version. The evidence payload has `response_schema_version` 2 and SQLite `database_schema_version` 1 or 2. Its legacy `schema_version` field remains the SQLite version. A version resolution that stops before opening SQLite keeps the legacy default value 1 in both fields. Comparison has its own response `schema_version` 1. Inventory and citation results use `response_schema_version` 1. The server identity reports the installed Refbound package version. Valid domain outcomes, including version ambiguity, abstention and citation mismatch, are structured results. Invalid tool arguments, readiness failures and work limits produce tool errors. Unknown tools produce an MCP protocol error.
 
 ## Evaluation
 

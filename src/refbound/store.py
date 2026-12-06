@@ -77,8 +77,23 @@ def lookup_version(db: sqlite3.Connection, package: str, version: str) -> Bindin
     return Binding(*row) if row else None
 
 
-def list_versions(db: sqlite3.Connection) -> list[Binding]:
-    return [Binding(*row) for row in db.execute(_BINDINGS + "ORDER BY b.package, b.version_key")]
+def list_versions(
+    db: sqlite3.Connection,
+    *,
+    package: str | None = None,
+    after: tuple[str, str] = ("", ""),
+    limit: int = -1,
+) -> list[Binding]:
+    # Use the binding key for continuation so pagination never scans an unbounded offset.
+    scope = "AND b.package = ? " if package is not None else ""
+    args = (*after, package, limit) if package is not None else (*after, limit)
+    statement = (
+        _BINDINGS
+        + "WHERE (b.package, b.version_key) > (?, ?) "
+        + scope
+        + "ORDER BY b.package, b.version_key LIMIT ?"
+    )
+    return [Binding(*row) for row in db.execute(statement, args)]
 
 
 def _insert_document(db: sqlite3.Connection, snapshot_id: int, document: Document) -> None:

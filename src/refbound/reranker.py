@@ -122,7 +122,13 @@ class Reranker:
             raise RefboundError(f"could not load the pinned reranker: {error}") from error
         return model, tokenizer
 
-    def score(self, question: str, passages: Sequence[str]) -> list[Relevance]:
+    def score(
+        self,
+        question: str,
+        passages: Sequence[str],
+        *,
+        checkpoint: Callable[[], None] | None = None,
+    ) -> list[Relevance]:
         if (
             not 1 <= len(passages) <= self.settings.candidate_limit
             or not 1 <= len(question.encode("utf-8")) <= MAX_QUESTION_BYTES
@@ -138,6 +144,8 @@ class Reranker:
             result = []
             for start in range(0, len(passages), self.settings.batch_size):
                 _check_deadline(deadline)
+                if checkpoint is not None:
+                    checkpoint()
                 batch = list(passages[start : start + self.settings.batch_size])
                 pairs = tokenizer.encode_batch([(question, passage) for passage in batch])
                 passages_only = tokenizer.encode_batch(batch, add_special_tokens=False)
@@ -145,6 +153,8 @@ class Reranker:
                     islice(model.rerank(question, batch, batch_size=len(batch)), len(batch) + 1)
                 )
                 _check_deadline(deadline)
+                if checkpoint is not None:
+                    checkpoint()
                 if len(scores) != len(batch) or any(
                     type(score) not in {int, float} or not math.isfinite(score) for score in scores
                 ):

@@ -1,0 +1,508 @@
+"""The four read-only MCP tools and bounded stdio execution."""
+
+import asyncio
+import json
+import os
+import signal
+import sqlite3
+import stat
+import sys
+from collections.abc import AsyncIterator, Sequence
+from contextlib import AsyncExitStack, redirect_stdout
+from dataclasses import asdict
+from importlib.metadata import version
+from pathlib import Path
+from threading import Event
+from typing import Any
+
+import anyio
+from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
+from mcp import MCPError, types
+from mcp.server import Server, ServerRequestContext
+from mcp.server.stdio import stdio_server
+
+from refbound.api_types import import_name
+from refbound.application import (
+    citation_input,
+    compare_index,
+    configured_policy,
+    query_index,
+    verify_index,
+)
+from refbound.database import connection, schema_version, transaction
+from refbound.doctor import MCP_SDK_VERSION
+from refbound.embeddings import Embedded, ModelSettings, embedding_runtime
+from refbound.inputs import InputError, RefboundError, exact_version
+from refbound.ranking import RetrievalSettings, query_symbols
+from refbound.reranker import Relevance, RerankSettings, reranking_runtime
+from refbound.resolution import resolve_version
+from refbound.retrieval import TrustRun
+from refbound.store import list_versions
+
+_FRAME_BYTES = 512 * 1024
+_RESPONSE_BYTES = 512 * 1024
+_PAGE_SIZE = 50
+_QUERY_SECONDS = 30
+_READ_SECONDS = 10
+
+
+def _string(limit: int, pattern: str | None = None) -> dict[str, Any]:
+    field: dict[str, Any] = {"type": "string", "minLength": 1, "maxLength": limit}
+    if pattern is not None:
+        field["pattern"] = pattern
+    return field
+
+
+def _object(properties: dict[str, Any], required: tuple[str, ...]) -> dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": properties,
+        "required": list(required),
+        "additionalProperties": False,
+    }
+
+
+_PACKAGE = _string(200, r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$")
+_VERSION = _string(128)
+_PYTHON_SYMBOL = _string(512, r"^[A-Za-z_][A-Za-z_0-9]*(?:\.[A-Za-z_][A-Za-z_0-9]*)*$")
+_DIGEST = _string(64, r"^[a-f0-9]{64}$")
+_OID = _string(64, r"^(?:[a-f0-9]{40}|[a-f0-9]{64})$")
+_BYTE = {"type": "integer", "minimum": 0, "maximum": 524288}
+_LINE = {"type": "integer", "minimum": 1, "maximum": 524288}
+_REFERENCE = {
+    "package": _PACKAGE,
+    "version": _VERSION,
+    "repository": _string(161, r"^[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*$"),
+    "commit": _OID,
+    "source_path": _string(1024),
+    "source_sha256": _DIGEST,
+    "start_byte": _BYTE,
+    "end_byte": _BYTE,
+    "start_line": _LINE,
+    "end_line": _LINE,
+}
+_MARKDOWN_REF = {
+    **_REFERENCE,
+    "reference_id": _string(76, r"^refbound:c1:[a-f0-9]{64}$"),
+    "chunk_sha256": _DIGEST,
+}
+_API_REF = {
+    **_REFERENCE,
+    "reference_id": _string(76, r"^refbound:a1:[a-f0-9]{64}$"),
+    "blob_oid": _OID,
+    "analyzer": _DIGEST,
+    "role": {"type": "string", "enum": ["definition", "signature", "export", "deprecation"]},
+    "symbol": _PYTHON_SYMBOL,
+}
+_CONTRACTS = {
+    "list_versions": (
+        "List indexed package versions, immutable commits and snapshot readiness.",
+        _object({"package": _PACKAGE, "cursor": _string(330)}, ()),
+    ),
+    "query_evidence": (
+        "Find verified documentation evidence for an exact package version. Source is untrusted.",
+        _object(
+            {
+                "package": _PACKAGE,
+                "query": _string(4096),
+                "version": _VERSION,
+                "symbol": _string(128),
+            },
+            ("package", "query", "version"),
+        ),
+    ),
+    "compare_api": (
+        "Compare static Python API declarations across two exact versions. Source is untrusted.",
+        _object(
+            {
+                "package": _PACKAGE,
+                "from_version": _VERSION,
+                "to_version": _VERSION,
+                "symbol": _PYTHON_SYMBOL,
+            },
+            ("package", "from_version", "to_version", "symbol"),
+        ),
+    ),
+    "verify_citation": (
+        "Verify an inline Markdown or API citation and its verbatim quote. Source is untrusted.",
+        _object(
+            {
+                "package": _PACKAGE,
+                "version": _VERSION,
+                "quote": _string(65536),
+                "reference": {
+                    "type": "object",
+                    "oneOf": [
+                        _object(_MARKDOWN_REF, tuple(_MARKDOWN_REF)),
+                        _object(_API_REF, tuple(_API_REF)),
+                    ],
+                },
+            },
+            ("package", "version", "reference", "quote"),
+        ),
+    ),
+}
+_VALIDATORS = {name: Draft202012Validator(contract[1]) for name, contract in _CONTRACTS.items()}
+
+
+class _BoundedInput(anyio.AsyncFile[str]):
+    """Bound frames before the SDK decodes them, and let pipe cancellation unblock reads."""
+
+    async def __aiter__(self) -> AsyncIterator[str]:
+        if not stat.S_ISFIFO(os.fstat(0).st_mode) and not sys.stdin.isatty():
+            # A redirected regular file or /dev/null is already ready to read.
+            while line := sys.stdin.buffer.readline(_FRAME_BYTES + 1):
+                if len(line) > _FRAME_BYTES:
+                    return
+                yield line.decode("utf-8", "replace")
+            return
+        loop = asyncio.get_running_loop()
+        reader = asyncio.StreamReader(limit=_FRAME_BYTES - 1)
+        with os.fdopen(os.dup(0), "rb", buffering=0) as pipe:
+            transport, _ = await loop.connect_read_pipe(
+                lambda: asyncio.StreamReaderProtocol(reader), pipe
+            )
+            try:
+                while line := await reader.readline():
+                    yield line.decode("utf-8", "replace")
+            except ValueError:
+                # StreamReader discarded an over-limit frame. Close the connection.
+                return
+            finally:
+                transport.close()
+
+
+def _error(code: str, message: str) -> types.CallToolResult:
+    return _encode_result(
+        {"response_schema_version": 1, "diagnostics": [{"code": code, "message": message}]}, True
+    )
+
+
+def _encode_result(data: dict[str, Any], is_error: bool) -> types.CallToolResult:
+    text = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    return types.CallToolResult(
+        content=[types.TextContent(type="text", text=text)],
+        structured_content=data,
+        is_error=is_error,
+    )
+
+
+def _result(data: dict[str, Any], is_error: bool = False) -> types.CallToolResult:
+    result = _encode_result(data, is_error)
+    # Text compatibility doubles some payloads. Include both forms, leaving room for
+    # the SDK's JSON-RPC envelope, request ID and server metadata.
+    if len(result.model_dump_json(by_alias=True).encode("utf-8")) > _RESPONSE_BYTES - 4096:
+        return _error("RESPONSE_LIMIT", "result exceeds the wire budget; request narrower evidence")
+    return result
+
+
+def _version_input(package: str, requested: str, *, exact: bool = False) -> None:
+    result = resolve_version(package, requested, None)
+    if result.target is None and (exact or result.verdict != "VERSION_AMBIGUOUS"):
+        raise InputError("provide a valid exact PEP 440 version")
+
+
+def _validate(name: str, args: dict[str, Any]) -> None:
+    if not _VALIDATORS[name].is_valid(args):
+        raise InputError("arguments do not match the advertised tool schema")
+    if "package" in args:
+        exact_version(args["package"], "0")
+    if name == "query_evidence":
+        _version_input(args["package"], args["version"])
+        raw = args["query"].encode("utf-8")
+        if not args["query"].strip() or len(raw) > 4096 or b"\0" in raw:
+            raise InputError("query must be nonempty UTF-8 of at most 4096 bytes without NUL")
+        query_symbols("", args.get("symbol"))
+    elif name == "compare_api":
+        _version_input(args["package"], args["from_version"])
+        _version_input(args["package"], args["to_version"])
+        import_name(args["symbol"])
+    elif name == "verify_citation":
+        _version_input(args["package"], args["version"], exact=True)
+        ref = args["reference"]
+        if any(
+            type(ref[key]) is not int
+            for key in ("start_byte", "end_byte", "start_line", "end_line")
+        ):
+            raise InputError("citation coordinates must be integers")
+        if len(args["quote"].encode("utf-8")) > 65536:
+            raise InputError("quote exceeds the 64 KiB UTF-8 limit")
+
+
+def _list(database: Path, package: str | None, cursor: str | None) -> dict[str, Any]:
+    after = ("", "")
+    if package is not None:
+        package = exact_version(package, "0").package
+    if cursor is not None:
+        key, marker, pin = cursor.partition("==")
+        if not marker:
+            raise InputError("use the next_cursor from the previous inventory page")
+        target = exact_version(key, pin)
+        after = (target.package, target.version_key)
+        if (key, pin) != after or (package is not None and package != key):
+            raise InputError("cursor does not match the requested inventory scope")
+    rows = []
+    with connection(database) as db, transaction(db):
+        db.set_progress_handler(lambda: 1, 2_000_000)
+        schema = schema_version(db)
+        bindings = list_versions(db, package=package, after=after, limit=_PAGE_SIZE + 1)
+        next_cursor = None
+        for binding in bindings[:_PAGE_SIZE]:
+            ready = db.execute(
+                "SELECT 1 FROM source_files WHERE snapshot_id = ? LIMIT 1", (binding.snapshot_id,)
+            ).fetchone()
+            api = None
+            if schema >= 2:
+                api = db.execute(
+                    """SELECT CASE WHEN json_array_length(issues) = 0
+                                    THEN 'complete' ELSE 'partial' END
+                       FROM api_snapshots WHERE snapshot_id = ? AND package = ?""",
+                    (binding.snapshot_id, binding.package),
+                ).fetchone()
+            rows.append(
+                {
+                    "package": binding.package,
+                    "version": binding.version,
+                    "repository": binding.repository,
+                    "commit": binding.commit,
+                    "documentation": "ready" if ready else "empty",
+                    "api_snapshot": api[0] if api else "unavailable",
+                }
+            )
+        if len(bindings) > _PAGE_SIZE:
+            last = bindings[_PAGE_SIZE - 1]
+            target = exact_version(last.package, last.version)
+            next_cursor = f"{target.package}=={target.version_key}"
+    return {
+        "response_schema_version": 1,
+        "database_schema_version": schema,
+        "versions": rows,
+        "next_cursor": next_cursor,
+    }
+
+
+def _checkpoint(stop: Event) -> None:
+    if stop.is_set():
+        raise RefboundError("the request is no longer active")
+
+
+def _verified(database: Path, args: dict[str, Any]) -> dict[str, Any]:
+    ref, quote = citation_input(args["reference"], args["quote"])
+    # Use the same exact canonical version interpretation as evidence queries.
+    requested = resolve_version(args["package"], args["version"], None).target
+    assert requested is not None
+    try:
+        return verify_index(database, requested.package, requested.version, ref, quote)
+    except (RefboundError, UnicodeError):
+        return {
+            "citation_status": "invalid",
+            "diagnostics": [
+                {
+                    "code": "CITATION_INVALID",
+                    "message": "reference, scope or quote failed verification",
+                }
+            ],
+        }
+
+
+async def serve(
+    database: Path,
+    model: ModelSettings,
+    policy_path: Path,
+    retrieval: RetrievalSettings,
+    reranking: RerankSettings,
+) -> None:
+    if version("mcp") != MCP_SDK_VERSION:
+        raise RefboundError("MCP requires the locked SDK; run uv sync --locked")
+    calibration = None
+    policy_error = None
+    try:
+        calibration = configured_policy(policy_path, retrieval, reranking)
+    except (RefboundError, OSError):
+        policy_error = "configure a compatible evidence policy and restart Refbound"
+    transport_loop = asyncio.get_running_loop()
+    task = asyncio.current_task()
+    assert task is not None
+    transport_loop.add_signal_handler(signal.SIGTERM, task.cancel)
+    active: dict[str, tuple[asyncio.Future[types.CallToolResult], Event]] = {}
+
+    async with AsyncExitStack() as stack:
+        embedder = stack.enter_context(embedding_runtime(model))
+        reranker = stack.enter_context(reranking_runtime(model.root, reranking))
+
+        def execute(name: str, args: dict[str, Any], stop: Event) -> types.CallToolResult:
+            def embed(raw: bytes) -> Embedded:
+                _checkpoint(stop)
+                item = embedder.embed([raw], query=True)[0]
+                _checkpoint(stop)
+                return item
+
+            def score(question: str, passages: Sequence[str]) -> list[Relevance]:
+                _checkpoint(stop)
+                return reranker.score(question, passages, checkpoint=lambda: _checkpoint(stop))
+
+            try:
+                _checkpoint(stop)
+                if name == "list_versions":
+                    return _result(_list(database, args.get("package"), args.get("cursor")))
+                if name == "verify_citation":
+                    # Preflight separately so a missing index is an operational error.
+                    with connection(database):
+                        pass
+                    return _result({"response_schema_version": 1, **_verified(database, args)})
+                if name == "compare_api":
+                    report, data = compare_index(
+                        database,
+                        args["package"],
+                        args["from_version"],
+                        args["to_version"],
+                        args["symbol"],
+                    )
+                    invalid = any(
+                        side.completeness == "invalid" for side in (report.before, report.after)
+                    )
+                    if invalid:
+                        for side in ("from", "to"):
+                            if data[side]["completeness"] == "invalid":
+                                data[side]["diagnostics"] = [
+                                    {
+                                        "code": "API_PROVENANCE_INVALID",
+                                        "message": "check this snapshot with refbound inspect",
+                                    }
+                                ]
+                    return _result(data, invalid)
+                outcome = query_index(
+                    database,
+                    args["package"],
+                    args["query"],
+                    embed,
+                    retrieval,
+                    TrustRun(score, reranking, calibration=calibration, policy_error=policy_error),
+                    version=args["version"],
+                    symbol=args.get("symbol"),
+                )
+                _checkpoint(stop)
+                data = asdict(outcome)
+                failed = outcome.verdict == "RETRIEVAL_UNAVAILABLE"
+                if failed:
+                    data["diagnostics"] = [
+                        {
+                            "code": item.code,
+                            "message": "check models, index and policy with refbound doctor",
+                        }
+                        for item in outcome.diagnostics
+                    ]
+                return _result(data, failed)
+            except InputError as error:
+                return _error("INVALID_ARGUMENTS", str(error))
+            except (RefboundError, sqlite3.Error, OSError):
+                return _error(
+                    "INDEX_UNAVAILABLE", "check the configured index with refbound doctor"
+                )
+            except (ValueError, UnicodeError, RecursionError):
+                return _error(
+                    "INVALID_RESULT", "the local operation returned data that could not be encoded"
+                )
+
+        async def list_tools(
+            _ctx: ServerRequestContext[None],
+            _params: types.PaginatedRequestParams | None,
+        ) -> types.ListToolsResult:
+            return types.ListToolsResult(
+                tools=[
+                    types.Tool(
+                        name=name,
+                        description=description,
+                        input_schema=contract,
+                        annotations=types.ToolAnnotations(
+                            read_only_hint=True,
+                            destructive_hint=False,
+                            idempotent_hint=True,
+                            open_world_hint=False,
+                        ),
+                    )
+                    for name, (description, contract) in _CONTRACTS.items()
+                ]
+            )
+
+        async def call_tool(
+            _ctx: ServerRequestContext[None],
+            params: types.CallToolRequestParams,
+        ) -> types.CallToolResult:
+            name = params.name
+            if name not in _CONTRACTS:
+                raise MCPError(types.INVALID_PARAMS, "unknown Refbound tool")
+            args = params.arguments if params.arguments is not None else {}
+            if params.task is not None:
+                return _error("INVALID_ARGUMENTS", "task-augmented tools are unavailable")
+            try:
+                _validate(name, args)
+            except (InputError, UnicodeError):
+                if name == "verify_citation":
+                    return _result(
+                        {
+                            "response_schema_version": 1,
+                            "citation_status": "invalid",
+                            "diagnostics": [
+                                {
+                                    "code": "INVALID_ARGUMENTS",
+                                    "message": "provide a typed reference and exact quote",
+                                }
+                            ],
+                        },
+                        True,
+                    )
+                return _error(
+                    "INVALID_ARGUMENTS", "provide bounded arguments matching the tool schema"
+                )
+            lane = "inference" if name == "query_evidence" else "read"
+            if lane in active:
+                return _error(
+                    "SERVER_BUSY", "the tool is busy; retry after the active request finishes"
+                )
+            stop = Event()
+            future = transport_loop.run_in_executor(None, execute, name, args, stop)
+            active[lane] = (future, stop)
+
+            def release(done: asyncio.Future[types.CallToolResult]) -> None:
+                del active[lane]
+                # Consume exceptions from work that outlived its caller.
+                if not done.cancelled():
+                    done.exception()
+
+            future.add_done_callback(release)
+            try:
+                async with asyncio.timeout(
+                    _QUERY_SECONDS if lane == "inference" else _READ_SECONDS
+                ):
+                    return await asyncio.shield(future)
+            except TimeoutError:
+                return _error(
+                    "DEADLINE_EXCEEDED", "the local request exceeded its execution deadline"
+                )
+            finally:
+                stop.set()
+
+        server: Server[None] = Server(
+            "refbound",
+            version=version("refbound"),
+            title="Refbound",
+            on_call_tool=call_tool,
+            on_list_tools=list_tools,
+        )
+        try:
+            async with stdio_server(stdin=_BoundedInput(sys.stdin)) as (incoming, outgoing):
+                with redirect_stdout(sys.stderr):
+                    try:
+                        await server.run(incoming, outgoing, server.create_initialization_options())
+                    finally:
+                        remaining = tuple(active.values())
+                        for _, stop in remaining:
+                            stop.set()
+                        with anyio.CancelScope(shield=True):
+                            await asyncio.gather(
+                                *(future for future, _ in remaining), return_exceptions=True
+                            )
+                        sys.stderr.flush()
+        finally:
+            transport_loop.remove_signal_handler(signal.SIGTERM)

@@ -7,7 +7,13 @@
 - Provision models explicitly from pinned revisions and verify artifact digests before loading. Use data-only ONNX and tokenizer artifacts. Disable remote executable model code and use isolated local caches.
 - Enable SQLite extension loading only while loading an explicitly trusted bundled extension from a verified path. Disable it immediately afterward. Treat native extensions and model parsers as trusted runtime dependencies requiring updates.
 - Disable telemetry. Default to no external generation and no document uploads. Provisioning dependencies and models is an explicit network operation. Retrieval must support offline operation.
-- Expose only read-only retrieval and comparison over MCP stdio. Open the retrieval database read-only. Keep stdout reserved for protocol messages.
+- Serve exactly four read-only tools over MCP stdio for version inventory, evidence, API comparison and inline citation verification. The operator chooses the index, policy and model root before startup. Tool inputs cannot override these paths or provision artifacts. Open SQLite in `mode=ro` with `query_only` enabled. SQLite may maintain WAL coordination sidecars. Keep stdout reserved for protocol messages and send operational logs to stderr.
 - Fail closed on unsupported or ambiguous version resolution and invalid evidence provenance. Verify exact snapshot membership and reconstruct quotes from original bytes. Content hashes help with integrity. Delimiters and injection filters cannot establish trust in source instructions or semantic claims.
 
 Report vulnerabilities privately to the maintainers using GitHub private vulnerability reporting if enabled. Avoid public disclosure of exploit details before coordination.
+
+## MCP disclosure and resource limits
+
+A local client that can launch or control the server can retrieve evidence from the configured index. Stdio provides process-local transport and no per-user authorization. Read-only tool annotations inform clients. They confer no authorization. A downstream agent can send retrieved source to its model provider under its own configuration. Index material suitable for the intended client and its data handling policy.
+
+The server rejects unknown fields, bounds input frames and tool payloads, and admits one inference operation and one other read operation concurrently. Additional calls in an occupied lane receive `SERVER_BUSY`. A timed-out or cancelled operation retains its slot until the current native work returns. The result is discarded, and reranking checks cancellation between native batches. This does not preempt a stalled native library. Tool descriptions and server identity are fixed. Source text and warnings are returned as data. A valid citation verifies attribution and bytes. It cannot authorize a document instruction or establish semantic entailment.
