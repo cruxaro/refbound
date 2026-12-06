@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass, fields
 from hashlib import sha256
 
 from refbound.database import require_write
-from refbound.inputs import RefboundError
+from refbound.inputs import Limits, RefboundError
 
 
 @dataclass(frozen=True)
@@ -88,13 +88,9 @@ def register_representation(db: sqlite3.Connection, representation: Representati
     require_write(db)
     descriptor = representation.descriptor()
     fingerprint = _fingerprint(descriptor)
-    existing = db.execute(
-        "SELECT id, descriptor FROM representations WHERE fingerprint = ?", (fingerprint,)
-    ).fetchone()
+    existing = find_representation(db, representation)
     if existing is not None:
-        if existing[1] != descriptor:
-            raise RefboundError("embedding representation fingerprint collision")
-        return int(existing[0])
+        return existing
     rep_id: int = db.execute(
         """
         INSERT INTO representations(fingerprint, descriptor, kind, dimensions, dtype, metric)
@@ -110,6 +106,25 @@ def register_representation(db: sqlite3.Connection, representation: Representati
         ),
     ).fetchone()[0]
     db.execute(_table_sql(rep_id, representation.dimensions, representation.metric))
+    return rep_id
+
+
+def find_representation(db: sqlite3.Connection, representation: Representation) -> int | None:
+    row = db.execute(
+        "SELECT id, fingerprint, descriptor, kind, dimensions, dtype, metric "
+        "FROM representations WHERE fingerprint = ?",
+        (representation.fingerprint(),),
+    ).fetchone()
+    if row is None:
+        return None
+    if _read_representation(row) != representation:
+        raise RefboundError("embedding representation fingerprint collision")
+    rep_id: int = row[0]
+    ddl = db.execute(
+        "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?", (_table(rep_id),)
+    ).fetchone()
+    if ddl != (_table_sql(rep_id, representation.dimensions, representation.metric),):
+        raise RefboundError("missing or incompatible vec0 representation index")
     return rep_id
 
 
@@ -145,7 +160,7 @@ def _representation(db: sqlite3.Connection, rep_id: int) -> Representation:
     return _read_representation(row)
 
 
-def _validate_embedding(rep: Representation, vector: bytes) -> None:
+def validate_embedding(rep: Representation, vector: bytes) -> None:
     if not isinstance(vector, bytes) or len(vector) != 4 * rep.dimensions:
         raise RefboundError("embedding byte length does not match float32 representation")
     values = struct.unpack(f"={rep.dimensions}f", vector)
@@ -162,7 +177,7 @@ def put_embedding(
     db: sqlite3.Connection, representation_id: int, chunk: str, vector: bytes
 ) -> None:
     require_write(db)
-    _validate_embedding(_representation(db, representation_id), vector)
+    validate_embedding(_representation(db, representation_id), vector)
     existing = db.execute(
         "SELECT vector FROM embeddings WHERE representation_id = ? AND chunk_sha256 = ?",
         (representation_id, chunk),
@@ -173,11 +188,18 @@ def put_embedding(
         raise RefboundError("embedding bytes conflict for this chunk and representation")
 
 
-def _validate_partition(db: sqlite3.Connection, rep_id: int, snapshot_id: int) -> None:
+def validate_partition(
+    db: sqlite3.Connection,
+    rep_id: int,
+    snapshot_id: int,
+    representation: Representation | None = None,
+) -> int:
     table = _table(rep_id)
     expected = db.execute(
         "SELECT count(DISTINCT chunk_sha256) FROM occurrences WHERE snapshot_id = ?", (snapshot_id,)
     ).fetchone()[0]
+    if expected > Limits().chunks:
+        raise RefboundError("vector partition exceeds the snapshot chunk limit")
     actual = db.execute(
         """
         SELECT count(*) FROM vector_entries v
@@ -206,6 +228,9 @@ def _validate_partition(db: sqlite3.Connection, rep_id: int, snapshot_id: int) -
         ).fetchone()
         if row != (snapshot_id, vector):
             raise RefboundError("vec0 row disagrees with its snapshot or embedding")
+        if representation is not None:
+            validate_embedding(representation, vector)
+    return int(expected)
 
 
 def activate_partition(db: sqlite3.Connection, rep_id: int, snapshot_id: int) -> None:
@@ -217,7 +242,7 @@ def activate_partition(db: sqlite3.Connection, rep_id: int, snapshot_id: int) ->
         "SELECT 1 FROM vector_coverage WHERE representation_id = ? AND snapshot_id = ?",
         (rep_id, snapshot_id),
     ).fetchone():
-        _validate_partition(db, rep_id, snapshot_id)
+        validate_partition(db, rep_id, snapshot_id)
         return
     for chunk, vector in db.execute(
         """
@@ -230,7 +255,7 @@ def activate_partition(db: sqlite3.Connection, rep_id: int, snapshot_id: int) ->
     ):
         if vector is None:
             raise RefboundError("cannot activate a vector partition with missing embeddings")
-        _validate_embedding(rep, vector)
+        validate_embedding(rep, vector)
         row_id = db.execute(
             "INSERT INTO vector_entries(representation_id, snapshot_id, chunk_sha256) "
             "VALUES (?, ?, ?) RETURNING id",
@@ -240,7 +265,7 @@ def activate_partition(db: sqlite3.Connection, rep_id: int, snapshot_id: int) ->
             f"INSERT INTO {table}(rowid, snapshot_id, embedding) VALUES (?, ?, ?)",
             (row_id, snapshot_id, vector),
         )
-    _validate_partition(db, rep_id, snapshot_id)
+    validate_partition(db, rep_id, snapshot_id)
     db.execute("INSERT INTO vector_coverage VALUES (?, ?)", (rep_id, snapshot_id))
 
 
@@ -263,11 +288,11 @@ def validate_vectors(db: sqlite3.Connection) -> None:
         for (vector,) in db.execute(
             "SELECT vector FROM embeddings WHERE representation_id = ?", (rep_id,)
         ):
-            _validate_embedding(rep, vector)
+            validate_embedding(rep, vector)
         for (snapshot_id,) in db.execute(
             "SELECT snapshot_id FROM vector_coverage WHERE representation_id = ?", (rep_id,)
         ):
-            _validate_partition(db, rep_id, snapshot_id)
+            validate_partition(db, rep_id, snapshot_id)
         rows = db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
         covered = db.execute(
             """
@@ -283,3 +308,11 @@ def validate_vectors(db: sqlite3.Connection) -> None:
             raise RefboundError("vec0 index contains unmapped or unpublished rows")
     if tables:
         raise RefboundError("database contains a vec0 index with no representation")
+
+
+def partition_knn_sql(representation_id: int) -> str:
+    # sqlite-vec consumes both MATCH and the partition equality inside xBestIndex.
+    return (
+        f"SELECT rowid, distance FROM {_table(representation_id)} "
+        "WHERE embedding MATCH ? AND k = ? AND snapshot_id = ? ORDER BY distance"
+    )

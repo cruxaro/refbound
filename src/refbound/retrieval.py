@@ -1,0 +1,341 @@
+"""Read-only, exact-snapshot retrieval and source validation."""
+
+import math
+import sqlite3
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from time import monotonic
+from typing import Literal
+
+from refbound.database import SCHEMA_VERSION, connection, transaction
+from refbound.embeddings import REPRESENTATION, Embedded
+from refbound.inputs import InputError, Limits, RefboundError
+from refbound.ranking import (
+    Component,
+    Match,
+    RetrievalSettings,
+    lexical_query,
+    query_symbols,
+    symbol_score,
+    weighted_rrf,
+)
+from refbound.resolution import Diagnostic, resolve_version
+from refbound.store import Binding, Citation, citations, lookup_version
+from refbound.vectors import (
+    Representation,
+    find_representation,
+    partition_knn_sql,
+    validate_embedding,
+    validate_partition,
+)
+
+Mode = Literal["hybrid", "bm25", "dense"]
+
+
+@dataclass(frozen=True)
+class Evidence:
+    candidate_id: str
+    scope: Binding
+    components: dict[str, Component]
+    fusion_score: float
+    occurrence_count: int
+    occurrences: tuple[Citation, ...]
+
+
+@dataclass(frozen=True)
+class QueryResult:
+    schema_version: int
+    requested_package: str
+    requested_version: str | None
+    scope: Binding | None
+    mode: Mode
+    representation_fingerprint: str | None
+    verdict: str
+    sufficiency: str
+    diagnostics: tuple[Diagnostic, ...]
+    evidence: tuple[Evidence, ...]
+    candidate_count: int
+    channel_counts: dict[str, int]
+
+
+class RetrievalError(RefboundError):
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def bm25_matches(db: sqlite3.Connection, snapshot: int, expression: str, limit: int) -> list[Match]:
+    if not expression:
+        return []
+    matches: dict[str, Match] = {}
+    for digest, occurrence, score, valid in db.execute(
+        """
+        SELECT o.chunk_sha256, o.id, bm25(occurrence_fts, 1.0, 2.0),
+               (s.snapshot_id = o.snapshot_id AND f.snapshot_id = o.snapshot_id
+                AND f.text = o.text AND f.heading_text = o.heading_text)
+        FROM occurrence_fts f
+        JOIN occurrences o ON o.id = f.rowid
+        LEFT JOIN source_files s ON s.id = o.file_id
+        WHERE occurrence_fts MATCH ? AND o.snapshot_id = ?
+        ORDER BY 3 ASC, o.chunk_sha256, s.path COLLATE BINARY, o.start_byte
+        LIMIT ?
+        """,
+        (expression, snapshot, Limits().chunks + 1),
+    ):
+        if valid != 1 or not math.isfinite(score):
+            raise RetrievalError(
+                "FTS_MEMBERSHIP_INVALID", "an FTS row disagrees with its occurrence"
+            )
+        matches.setdefault(digest, Match(digest, score, occurrence))
+        if len(matches) == limit:
+            break
+    return list(matches.values())
+
+
+def symbol_matches(
+    db: sqlite3.Connection, snapshot: int, identifiers: frozenset[str], limit: int
+) -> list[Match]:
+    if not identifiers:
+        return []
+    matches: dict[str, Match] = {}
+    deadline = monotonic() + 3
+    bytes_seen = 0
+    for count, (digest, occurrence, text, heading) in enumerate(
+        db.execute(
+            """
+            SELECT o.chunk_sha256, o.id, o.text, o.heading_text
+            FROM occurrences o JOIN source_files f ON f.id = o.file_id
+            WHERE o.snapshot_id = ? AND f.snapshot_id = ?
+            ORDER BY f.path COLLATE BINARY, o.start_byte
+            LIMIT ?
+            """,
+            (snapshot, snapshot, Limits().chunks + 1),
+        ),
+        start=1,
+    ):
+        bytes_seen += len(text.encode("utf-8")) + len(heading.encode("utf-8"))
+        if count > Limits().chunks or bytes_seen > 80 * 1024 * 1024 or monotonic() > deadline:
+            raise RetrievalError(
+                "QUERY_BUDGET_EXCEEDED", "exact-symbol scan exceeded its work limit"
+            )
+        score = symbol_score(text, identifiers) + symbol_score(heading, identifiers)
+        if score and (digest not in matches or score > matches[digest].score):
+            matches[digest] = Match(digest, float(score), occurrence)
+    return sorted(matches.values(), key=lambda item: (-item.score, item.chunk))[:limit]
+
+
+def dense_matches(
+    db: sqlite3.Connection,
+    scope: Binding,
+    rep_id: int,
+    expected: int,
+    vector: bytes,
+    settings: RetrievalSettings,
+) -> list[Match]:
+    limit = settings.candidate_limit
+    requested = min(expected, limit + settings.tie_budget + 1)
+    if not requested:
+        return []
+    rows = db.execute(partition_knn_sql(rep_id), (vector, requested, scope.snapshot_id)).fetchall()
+    if len(rows) != requested:
+        raise RetrievalError(
+            "VECTOR_INDEX_INVALID", "vec0 did not return the expected partition rows"
+        )
+    if len(rows) > limit and expected > requested and rows[limit - 1][1] == rows[-1][1]:
+        raise RetrievalError(
+            "DENSE_CUTOFF_TIE", "dense cutoff exceeds the deterministic tie budget"
+        )
+    matches = []
+    seen: set[str] = set()
+    for row_id, distance in rows:
+        row = db.execute(
+            """
+            SELECT v.chunk_sha256 FROM vector_entries v
+            WHERE v.id = ? AND v.representation_id = ? AND v.snapshot_id = ? AND EXISTS (
+                SELECT 1 FROM occurrences o
+                WHERE o.snapshot_id = v.snapshot_id AND o.chunk_sha256 = v.chunk_sha256
+            )
+            """,
+            (row_id, rep_id, scope.snapshot_id),
+        ).fetchone()
+        if row is None or row[0] in seen or not math.isfinite(distance):
+            raise RetrievalError(
+                "VECTOR_INDEX_INVALID", "an invalid vec0 match has no scoped mapping"
+            )
+        seen.add(row[0])
+        matches.append(Match(row[0], distance))
+    return sorted(matches, key=lambda item: (item.score, item.chunk))[:limit]
+
+
+def _ready(db: sqlite3.Connection, scope: Binding, rep: Representation) -> tuple[int, int]:
+    try:
+        rep_id = find_representation(db, rep)
+        if (
+            rep_id is None
+            or not db.execute(
+                "SELECT 1 FROM vector_coverage WHERE representation_id = ? AND snapshot_id = ?",
+                (rep_id, scope.snapshot_id),
+            ).fetchone()
+        ):
+            raise RetrievalError(
+                "VECTOR_COVERAGE_MISSING",
+                "run build-vectors for this exact snapshot and representation, "
+                "or select --mode bm25",
+            )
+        return rep_id, validate_partition(db, rep_id, scope.snapshot_id, rep)
+    except RetrievalError:
+        raise
+    except (RefboundError, sqlite3.Error) as error:
+        raise RetrievalError("VECTOR_INDEX_INVALID", str(error)) from error
+
+
+def _question(question: str) -> bytes:
+    try:
+        raw = question.encode("utf-8")
+    except UnicodeError as error:
+        raise InputError("question must be valid UTF-8") from error
+    if not question.strip() or len(raw) > 4096 or b"\0" in raw:
+        raise InputError("question must be nonempty UTF-8 of at most 4096 bytes without NUL")
+    return raw
+
+
+def query(
+    path: Path,
+    package: str,
+    question: str,
+    *,
+    pin: str | None = None,
+    lockfile: Path | None = None,
+    symbol: str | None = None,
+    mode: Mode = "hybrid",
+    result_limit: int | None = None,
+    settings: RetrievalSettings = RetrievalSettings(),
+    embed_query: Callable[[bytes], Embedded] | None = None,
+    representation: Representation = REPRESENTATION,
+    include_symbols: bool = True,
+) -> QueryResult:
+    raw_question = _question(question)
+    if mode not in {"hybrid", "bm25", "dense"}:
+        raise InputError("retrieval mode must be hybrid, bm25, or dense")
+    cap = settings.result_limit if result_limit is None else result_limit
+    if type(cap) is not int or not 1 <= cap <= 30:
+        raise InputError("query result limit must be an integer from 1 to 30")
+    expression = lexical_query(question) if mode != "dense" else ""
+    identifiers = query_symbols(question if mode == "hybrid" else "", symbol)
+    requested_package, requested_version = package[:200], pin[:128] if pin is not None else None
+    resolution = resolve_version(package, pin, lockfile)
+    scope = None
+    fingerprint = None
+
+    def response(
+        verdict: str,
+        diagnostics: tuple[Diagnostic, ...] = (),
+        evidence: tuple[Evidence, ...] = (),
+        count: int = 0,
+        counts: dict[str, int] | None = None,
+    ) -> QueryResult:
+        return QueryResult(
+            SCHEMA_VERSION,
+            requested_package,
+            requested_version,
+            scope,
+            mode,
+            fingerprint,
+            verdict,
+            "not_assessed",
+            diagnostics,
+            evidence,
+            count,
+            counts or {},
+        )
+
+    if resolution.target is None:
+        assert resolution.diagnostic is not None
+        return response(resolution.verdict, (resolution.diagnostic,))
+    target = resolution.target
+    notes = []
+    channels: dict[str, list[Match]] = {}
+    candidate_cap = settings.candidate_limit
+    ticks = 0
+
+    def sql_budget() -> int:
+        nonlocal ticks
+        ticks += 1
+        return int(ticks > 5000)
+
+    with connection(path) as db, transaction(db):
+        db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 8 * 1024 * 1024)
+        db.set_progress_handler(sql_budget, 1000)
+        try:
+            scope = lookup_version(db, target.package, target.version)
+            if scope is None:
+                return response(
+                    "VERSION_UNAVAILABLE",
+                    (
+                        Diagnostic(
+                            "SNAPSHOT_UNAVAILABLE", "the exact package version is not indexed"
+                        ),
+                    ),
+                )
+            if mode != "bm25":
+                fingerprint = representation.fingerprint()
+                rep_id, count = _ready(db, scope, representation)
+                channels["dense"] = []
+                if count:
+                    if embed_query is None:
+                        raise RetrievalError(
+                            "MODEL_UNAVAILABLE", "the local embedding runtime is missing"
+                        )
+                    try:
+                        embedded = embed_query(raw_question)
+                        validate_embedding(representation, embedded.vector)
+                    except RefboundError as error:
+                        raise RetrievalError("MODEL_UNAVAILABLE", str(error)) from error
+                    if embedded.truncated:
+                        notes.append(
+                            Diagnostic(
+                                "QUERY_EMBEDDING_TRUNCATED", "the model used its first 512 tokens"
+                            )
+                        )
+                    channels["dense"] = dense_matches(
+                        db, scope, rep_id, count, embedded.vector, settings
+                    )
+            if mode != "dense":
+                channels["bm25"] = bm25_matches(db, scope.snapshot_id, expression, candidate_cap)
+            if mode == "hybrid" and include_symbols:
+                channels["symbol"] = symbol_matches(
+                    db, scope.snapshot_id, identifiers, candidate_cap
+                )
+            fused = weighted_rrf(channels, settings.weights(), settings.rrf_k)
+            results = []
+            for item in fused[:cap]:
+                try:
+                    count, sources = citations(
+                        db, scope, item.chunk, settings.occurrence_limit, item.preferred_occurrence
+                    )
+                except (RefboundError, UnicodeError) as error:
+                    raise RetrievalError("PROVENANCE_INVALID", str(error)) from error
+                results.append(
+                    Evidence(item.chunk, scope, item.components, item.score, count, sources)
+                )
+            if not results:
+                notes.append(
+                    Diagnostic(
+                        "NO_CANDIDATES", "no scoped candidates matched the selected channels"
+                    )
+                )
+            return response(
+                "RANKED_CANDIDATES",
+                tuple(notes),
+                tuple(results),
+                len(fused),
+                {name: len(rows) for name, rows in sorted(channels.items())},
+            )
+        except RetrievalError as error:
+            return response("RETRIEVAL_UNAVAILABLE", (Diagnostic(error.code, str(error)[:500]),))
+        except sqlite3.Error as error:
+            code = "QUERY_BUDGET_EXCEEDED" if ticks > 5000 else "INDEX_READ_FAILED"
+            return response("RETRIEVAL_UNAVAILABLE", (Diagnostic(code, str(error)[:500]),))
+        finally:
+            db.set_progress_handler(None, 0)

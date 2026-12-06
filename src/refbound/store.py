@@ -6,7 +6,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from refbound.database import SCHEMA_VERSION, check_database, connection, transaction
-from refbound.git_source import Snapshot, git_object_digest, prepare_snapshot
+from refbound.git_source import Snapshot, git_object_digest, prepare_snapshot, safe_source_path
 from refbound.inputs import (
     InputError,
     Limits,
@@ -367,3 +367,110 @@ def inspect(db: sqlite3.Connection) -> Inventory:
             """
         ).fetchone()
         return Inventory(SCHEMA_VERSION, mode, stats, *counts)
+
+
+@dataclass(frozen=True)
+class SourceHeading:
+    title: str
+    level: int
+    line: int
+
+
+@dataclass(frozen=True)
+class Citation:
+    source_path: str
+    source_sha256: str
+    headings: tuple[SourceHeading, ...]
+    start_byte: int
+    end_byte: int
+    start_line: int
+    end_line: int
+    quote: str
+    citation_status: str = "verified"
+
+
+def citations(
+    db: sqlite3.Connection, scope: Binding, digest: str, limit: int, preferred: int | None
+) -> tuple[int, tuple[Citation, ...]]:
+    """Validate and reconstruct the returned occurrences from original source bytes."""
+    count = db.execute(
+        "SELECT count(*) FROM occurrences WHERE snapshot_id = ? AND chunk_sha256 = ?",
+        (scope.snapshot_id, digest),
+    ).fetchone()[0]
+    algorithm = "sha256" if len(scope.commit) == 64 else "sha1"
+    retrieved: list[Citation] = []
+    for row in db.execute(
+        """
+        SELECT o.file_id, o.heading_id, o.start_byte, o.end_byte, o.start_line, o.end_line,
+               o.heading_text, o.text, f.snapshot_id, f.path, f.original, f.sha256, f.blob_oid,
+               c.original, o.id
+        FROM occurrences o
+        LEFT JOIN source_files f ON f.id = o.file_id
+        LEFT JOIN chunks c ON c.sha256 = o.chunk_sha256
+        WHERE o.snapshot_id = ? AND o.chunk_sha256 = ?
+        ORDER BY (o.id IS NOT ?) ASC, f.path COLLATE BINARY, o.start_byte
+        LIMIT ?
+        """,
+        (scope.snapshot_id, digest, preferred, limit),
+    ):
+        file_id, heading_id, start, end, first, last, heading_text, text = row[:8]
+        file_snapshot, path, raw, file_digest, blob_oid, chunk, occurrence_id = row[8:]
+        if (
+            file_snapshot != scope.snapshot_id
+            or not isinstance(path, str)
+            or not safe_source_path(path)
+            or not isinstance(raw, bytes)
+            or not isinstance(chunk, bytes)
+            or not 0 <= start < end <= len(raw)
+            or len(raw) > Limits().file_bytes
+            or len(chunk) > Limits().chunk_bytes
+            or sha256(raw).hexdigest() != file_digest
+            or git_object_digest(algorithm, "blob", raw) != blob_oid
+            or raw[start:end] != chunk
+            or sha256(chunk).hexdigest() != digest
+        ):
+            raise RefboundError("invalid source membership, digest, or byte span")
+        offsets = line_offsets(raw)
+        if not 1 <= first <= last < len(offsets) or (start, end) != (
+            offsets[first - 1],
+            offsets[last],
+        ):
+            raise RefboundError("invalid source line span")
+        chain = _citation_headings(db, file_id, heading_id, first, len(offsets))
+        expected_heading = ""
+        for heading in chain:
+            expected_heading = _breadcrumb(expected_heading, heading.title)
+        if expected_heading != heading_text or text != retrieval_text(chunk):
+            raise RefboundError("retrieval text disagrees with source provenance")
+        if preferred == occurrence_id and not retrieved:
+            preferred = None
+        retrieved.append(
+            Citation(path, file_digest, chain, start, end, first, last, chunk.decode("utf-8"))
+        )
+    if not retrieved or preferred is not None:
+        raise RefboundError("ranked chunk has no matching source occurrence")
+    return count, tuple(retrieved)
+
+
+def _citation_headings(
+    db: sqlite3.Connection, file_id: int, heading_id: int | None, line: int, offset_count: int
+) -> tuple[SourceHeading, ...]:
+    nearest = db.execute(
+        "SELECT id FROM headings WHERE file_id = ? AND line <= ? ORDER BY line DESC LIMIT 1",
+        (file_id, line),
+    ).fetchone()
+    if heading_id != (nearest[0] if nearest else None):
+        raise RefboundError("invalid source heading attribution")
+    chain = []
+    level = 7
+    while heading_id is not None:
+        row = db.execute(
+            "SELECT title, level, line, parent_id FROM headings WHERE file_id = ? AND id = ?",
+            (file_id, heading_id),
+        ).fetchone()
+        if row is None or not 1 <= row[1] < level or not 1 <= row[2] <= line < offset_count:
+            raise RefboundError("invalid source heading hierarchy")
+        title, level, line, heading_id = row
+        chain.append(SourceHeading(title, level, line))
+        line -= 1
+    return tuple(reversed(chain))

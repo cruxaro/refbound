@@ -18,7 +18,7 @@ jobs:
           require-checksums: true
       - run: uv python install 3.12.16
       - run: uv sync --locked --python 3.12.16
-      - run: uv run --locked ruff check .
-      - run: uv run --locked ruff format --check .
-      - run: uv run --locked mypy
-      - run: uv run --locked pytest
+      - run: uv run --locked --offline ruff check .
+      - run: uv run --locked --offline ruff format --check .
+      - run: uv run --locked --offline mypy
+      - run: uv run --locked --offline pytest

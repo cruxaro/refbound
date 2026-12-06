@@ -1,6 +1,6 @@
 # Refbound
 
-Refbound M1 stores versioned documentation evidence in a local SQLite database. It ingests committed Markdown from a selected local Git repository and preserves original bytes, source coordinates, and exact package version bindings.
+Refbound stores committed Markdown and retrieves ranked candidates for an exact package version. Its local SQLite index preserves original bytes, source coordinates, exact version bindings, and separately activated vector partitions.
 
 ## Local commands
 
@@ -16,7 +16,19 @@ uv run --locked refbound --db evidence.sqlite3 list
 uv run --locked refbound --db evidence.sqlite3 inspect
 ```
 
-The commands write JSON to stdout and diagnostics to stderr. Exit codes are `0` for success, `1` for operational failures, and `2` for invalid input or configuration. `init` reports the schema version and effective journal mode. `ingest` returns the exact resolved binding. `list` shows package versions, immutable commits, and source refs. `inspect` opens the database read-only, validates integrity, and reports snapshot and index statistics. The default database path is `refbound.sqlite3` in the current directory.
+Query an ingested version with BM25, or explicitly provision the model and activate its vectors for dense or hybrid retrieval:
+
+```sh
+uv run --locked --offline refbound --db evidence.sqlite3 \
+  query example-project 'How do I set a timeout?' --version 1.2.3 --mode bm25
+uv run --locked refbound provision-model
+uv run --locked --offline refbound --db evidence.sqlite3 \
+  build-vectors example-project --version 1.2.3
+uv run --locked --offline refbound --db evidence.sqlite3 \
+  query example-project 'How do I set a timeout?' --version 1.2.3 --mode hybrid --limit 5
+```
+
+The commands write JSON to stdout. Operational failures exit `1` and invalid command arguments or configuration exit `2`. Completed lookups, including unresolved versions, exit `0`. Query results include structured diagnostics. `init` reports the schema version and effective journal mode, `ingest` returns the exact resolved binding, `list` shows package versions and commits, and `inspect` verifies integrity and reports snapshot statistics. Both `inspect` and `query` open the database read-only.
 
 Use `--config PATH` before the subcommand to load local TOML. A relative `index.path` is resolved beside that file. `--db` overrides it. Limit settings can lower the built-in caps.
 
@@ -27,7 +39,32 @@ path = "evidence.sqlite3"
 [limits]
 files = 500
 snapshot_bytes = 4194304
+
+[model]
+root = ".refbound-models"
+batch_size = 8
+threads = 1
+
+[retrieval]
+rrf_k = 60
+bm25_weight = 1.0
+dense_weight = 1.0
+symbol_weight = 1.5
+candidate_limit = 30
+result_limit = 10
+tie_budget = 64
+occurrence_limit = 3
 ```
+
+The default index is `refbound.sqlite3` and the default model root is `.refbound-models/`. Explicit relative paths in the TOML file are relative to that file. Global `--model-root` overrides the model path. Model batch size and CPU runtime threads are capped at 16 and four. Candidate counts are capped at 100 per channel, with at most 30 returned candidates and five verified source occurrences per candidate.
+
+## Retrieval and vector activation
+
+- `query PACKAGE QUESTION` accepts `--version` or a supported `--lockfile`. An explicit exact PEP 440 pin takes precedence. The supported uv.lock subset resolves reachable registry entries in a single project using host environment markers. Group-only selection, conflicting versions or sources, and unresolved markers require an explicit pin. A version range or missing exact binding yields no candidates.
+- The default `hybrid` mode uses BM25, dense KNN, and exact identifiers. Use `--symbol` to add one exact identifier to the hybrid channel. Double quotes delimit a lexical phrase. BM25 weights heading text more heavily than body text. FTS5 corpus-level BM25 statistics remain global, and candidate membership is strictly scoped before ranking cutoffs.
+- `provision-model` is the explicit network operation for the pinned BGE-small model. `build-vectors` and `query` verify stored artifact sizes and digests before model loading and run inference offline on CPU. Embeddings derive from chunk bytes. The model uses at most 512 tokens, including special tokens and the query prefix. The original citation spans retain every byte, and build output counts truncated inputs among newly generated embeddings.
+- `build-vectors` stores reusable embeddings in bounded batches. A separate transaction validates and activates the complete vector partition for the exact snapshot. Interrupted builds can reuse cached embeddings. Dense and hybrid modes return a diagnostic when coverage is missing or invalid. BM25 mode is available from lexical ingestion onward.
+- Scores are ranking values. The response reports each channel's rank and raw score, the fused score, logical candidate identity, and verified source spans. M2 marks sufficiency as `not_assessed`.
 
 ## Ingestion
 
@@ -35,7 +72,7 @@ snapshot_bytes = 4194304
 - Refbound reads committed UTF-8 `.md` and `.markdown` files in deterministic path order. Git operations use a temporary isolated view and read-only object commands. Source symlinks, submodule entries, unsafe paths, and unsupported object types cause ingestion to fail. Working tree changes are ignored. Keep the source object store stable during ingestion.
 - Supply the same repository identifier for different local copies of the same upstream repository. Package and version are operator assertions. The store records `local_git_assertion`, the supplied ref, the resolved ref and the full commit ID. A tag name does not authenticate a package release. Equal PEP 440 spellings share one binding, including release components that differ by trailing zeros. Prerelease, postrelease, dev, and local versions have separate exact identities.
 - Refbound preserves full file bytes, full heading titles, and occurrence spans. Chunk offsets are half-open byte ranges and display lines are one-based and inclusive. Markdown blocks are grouped within a section. Lists, tables, and fenced code blocks stay intact. An unclosed fence follows the CommonMark parser's span to end of input. An oversized indivisible block, invalid UTF-8, or a NUL byte causes ingestion to fail with file context. Empty files remain in the snapshot with zero occurrences. The derived FTS heading text uses the first 128 characters of each heading title.
-- Source, occurrence, and FTS5 writes publish together. Repeating a binding returns the original record. Multiple bindings may point to one snapshot. A conflicting binding is rejected. M1 generates no model embeddings.
+- Source, occurrence, and FTS5 writes publish together. Repeating a binding returns the original record. Multiple bindings may point to one snapshot. A conflicting binding is rejected.
 
 ### Resource limits
 
@@ -63,7 +100,7 @@ uv run --locked pytest
 git diff --check
 ```
 
-Tests use synthetic repositories and run offline after dependencies are installed. See [M0 verification](docs/m0-verification.md) for model provisioning and [M1 verification](docs/m1-verification.md) for storage checks.
+Tests use synthetic repositories and run offline after dependencies are installed. See [M2 verification](docs/m2-verification.md) for the pinned-model integration, calibration results and real-corpus review.
 
 - [Specification and evaluation protocol](SPEC.md)
 - [Security requirements](SECURITY.md)

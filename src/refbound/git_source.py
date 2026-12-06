@@ -245,6 +245,14 @@ def git_object_digest(algorithm: str, kind: str, raw: bytes) -> str:
     return digest.hexdigest()
 
 
+def safe_source_path(path: str) -> bool:
+    return bool(
+        1 <= len(path.encode("utf-8")) <= 1024
+        and not any(part.casefold() in {"", ".", "..", ".git"} for part in path.split("/"))
+        and not any(ord(c) < 32 or 127 <= ord(c) <= 159 or c in "\\:" for c in path)
+    )
+
+
 def _tree_files(
     tree: bytes, oid_length: int, limits: Limits
 ) -> tuple[list[tuple[str, str, int]], set[str]]:
@@ -266,11 +274,7 @@ def _tree_files(
             path = raw_path.decode("utf-8")
         except UnicodeDecodeError as error:
             raise RefboundError("Git tree has a path that is not UTF-8") from error
-        if (
-            any(part.casefold() in {"", ".", "..", ".git"} for part in path.split("/"))
-            or any(ord(c) < 32 or 127 <= ord(c) <= 159 or c in "\\:" for c in path)
-            or path in paths
-        ):
+        if not safe_source_path(path) or path in paths:
             raise RefboundError(f"unsafe or duplicate Git path {path!r}")
         paths.add(path)
         if (mode, kind, raw_size) == (b"040000", b"tree", b"-"):

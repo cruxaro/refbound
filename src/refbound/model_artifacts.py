@@ -1,0 +1,130 @@
+"""Pinned model manifests and explicit, verified artifact provisioning."""
+
+import hashlib
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from time import monotonic
+from urllib.request import urlopen
+
+from refbound.inputs import RefboundError
+
+
+@dataclass(frozen=True)
+class Artifact:
+    path: str
+    size: int
+    sha256: str
+
+
+@dataclass(frozen=True)
+class Model:
+    name: str
+    repository: str
+    revision: str
+    files: tuple[Artifact, ...]
+
+
+TOKENIZER = Artifact(
+    "tokenizer.json", 711396, "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66"
+)
+TOKENIZER_CONFIG = Artifact(
+    "tokenizer_config.json",
+    1242,
+    "0b29c7bfc889e53b36d9dd3e686dd4300f6525110eaa98c76a5dafceb2029f53",
+)
+EMBEDDING = Model(
+    "BAAI/bge-small-en-v1.5",
+    "Qdrant/bge-small-en-v1.5-onnx-Q",
+    "aa8f8b060edb00e03bfdd08813a2949946c8ba55",
+    (
+        Artifact(
+            "model_optimized.onnx",
+            66465124,
+            "51f1bd0addd6e859e42c2c8021a5e5461385bb676a649f4b269aa445449f2431",
+        ),
+        Artifact(
+            "config.json",
+            706,
+            "13582bcf2effc85b7bf3d3f5532e686bc1c9ce86bb009d10f0ec33cbe92299dd",
+        ),
+        Artifact(
+            "special_tokens_map.json",
+            695,
+            "5d5b662e421ea9fac075174bb0688ee0d9431699900b90662acd44b2a350503a",
+        ),
+        TOKENIZER,
+        TOKENIZER_CONFIG,
+    ),
+)
+
+
+def verify_file(path: Path, artifact: Artifact) -> None:
+    try:
+        if path.resolve() != path or not path.is_file() or path.stat().st_size != artifact.size:
+            raise RefboundError(f"missing, unsafe, or wrong-size artifact {artifact.path!r}")
+        with path.open("rb") as source:
+            digest = hashlib.sha256()
+            remaining = artifact.size
+            while remaining:
+                block = source.read(min(remaining, 1024 * 1024))
+                if not block:
+                    break
+                digest.update(block)
+                remaining -= len(block)
+            if remaining or source.read(1) or digest.hexdigest() != artifact.sha256:
+                raise RefboundError(f"SHA-256 mismatch for {artifact.path!r}")
+    except OSError as error:
+        raise RefboundError(f"cannot read model artifact {artifact.path!r}: {error}") from error
+
+
+def verify_model(model: Model, directory: Path) -> None:
+    try:
+        if directory.resolve() != directory:
+            raise RefboundError("model directory must not be a symlink")
+        paths = {artifact.path.split("/")[0] for artifact in model.files}
+        if directory.is_dir() and any(path.name not in paths for path in directory.iterdir()):
+            raise RefboundError("unexpected file in the pinned model directory")
+        for artifact in model.files:
+            verify_file(directory / artifact.path, artifact)
+    except (RefboundError, OSError) as error:
+        raise RefboundError(f"{error}; run provision-model in a clean model directory") from error
+
+
+def provision(model: Model, directory: Path) -> None:
+    directory = directory.absolute()
+    if directory.resolve() != directory:
+        raise RefboundError("model directory must not be a symlink")
+    directory.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=directory.parent, prefix="refbound-model-") as staging:
+        for artifact in model.files:
+            destination = directory / artifact.path
+            if destination.exists() or destination.is_symlink():
+                verify_file(destination, artifact)
+                continue
+            url = (
+                f"https://huggingface.co/{model.repository}/resolve/{model.revision}/"
+                f"{artifact.path}?download=true"
+            )
+            temporary = Path(staging) / "artifact"
+            deadline = monotonic() + 180
+            try:
+                with urlopen(url, timeout=20) as response, temporary.open("wb") as output:
+                    if not response.geturl().startswith("https://"):
+                        raise RefboundError("model download requires HTTPS")
+                    remaining = artifact.size + 1
+                    while remaining and (data := response.read1(min(remaining, 1024 * 1024))):
+                        if monotonic() >= deadline:
+                            raise RefboundError("model artifact transfer exceeded 180 seconds")
+                        output.write(data)
+                        remaining -= len(data)
+                verify_file(temporary, artifact)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                if destination.parent.resolve() != destination.parent:
+                    raise RefboundError("model artifact parent must not be a symlink")
+                temporary.replace(destination)
+            except OSError as error:
+                raise RefboundError(
+                    f"could not download pinned artifact {artifact.path!r}: {error}"
+                ) from error
+    verify_model(model, directory)
