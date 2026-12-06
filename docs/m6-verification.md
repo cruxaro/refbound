@@ -78,7 +78,7 @@ uv run --locked --offline python probes/m5_mcp.py "$actual" \
 
 ## Packaging and publication
 
-The macOS arm64 clean environment used hash-locked wheels from a separately provisioned cache. The candidate builds a wheel from the source distribution. The package check runs outside the checkout, tests both archive inventories and the installed console entry point, creates a schema 1 index, ingests two original Git snapshots, verifies Markdown and API citations, migrates to schema 2, compares signatures and calls the official MCP client. Linux x86-64 runs the same isolated install check through the commit-specific workflow. Windows was outside this verification.
+The macOS arm64 clean environment used hash-locked wheels from a separately provisioned cache. The candidate builds a wheel from the source distribution. The package check runs outside the checkout, tests both archive inventories and the installed console entry point, creates a schema 1 index, ingests two original Git snapshots, verifies Markdown and API citations, migrates to schema 2, compares signatures and calls the official MCP client. The first Linux workflow passed the tests and exposed a missing requirement-cache entry in the isolated offline installation. CI now provisions the exported hash-locked requirements before the offline tests, then installs and verifies the candidate in a fresh Linux x86-64 environment. Windows was outside this verification.
 
 ```sh
 uv lock --check
