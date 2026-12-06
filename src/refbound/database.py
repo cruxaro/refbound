@@ -13,8 +13,10 @@ from typing import Literal
 from refbound.inputs import RefboundError
 
 APPLICATION_ID = 0x52454642  # ASCII REFB
-MIGRATIONS = ("001.sql",)
+MIGRATIONS = ("001.sql", "002.sql")
+BASE_SCHEMA_VERSION = 1
 SCHEMA_VERSION = len(MIGRATIONS)
+_API_TABLES = {"api_snapshots", "api_files", "api_symbols", "api_locations"}
 BUSY_SECONDS = 2.0
 
 
@@ -53,6 +55,16 @@ def schema_version(db: sqlite3.Connection) -> int:
         app_id != 0 or db.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone()
     ):
         raise RefboundError("unversioned database is not empty; select a new database path")
+    api_tables = {
+        name
+        for (name,) in db.execute(
+            "SELECT name FROM sqlite_schema WHERE type = 'table' AND name LIKE 'api_%'"
+        )
+    } & _API_TABLES
+    if version == 2 and api_tables != _API_TABLES:
+        raise RefboundError("database claims a schema newer than supported by its existing tables")
+    if version == 1 and api_tables:
+        raise RefboundError("database API tables disagree with schema version 1")
     return version
 
 
@@ -77,7 +89,7 @@ def connection(path: Path, mode: Literal["ro", "rw", "rwc"] = "ro") -> Iterator[
         # Read the migration state and catalog on the same committed snapshot.
         with transaction(db):
             version = schema_version(db)
-        if mode != "rwc" and version != SCHEMA_VERSION:
+        if mode != "rwc" and version < BASE_SCHEMA_VERSION:
             raise RefboundError(f"database schema {version} requires init before use")
         _load_vec(db)
         yield db
@@ -120,20 +132,24 @@ def _apply_sql(db: sqlite3.Connection, script: str) -> None:
         db.execute(script[start:])
 
 
-def initialize(path: Path) -> str:
+def migrate(db: sqlite3.Connection, target: int) -> None:
+    require_write(db)
+    version = schema_version(db)
+    for number, name in enumerate(MIGRATIONS[version:target], start=version + 1):
+        try:
+            script = Path(__file__).with_name("migrations").joinpath(name).read_text("utf-8")
+            _apply_sql(db, script)
+            check_database(db)
+            db.execute(f"PRAGMA application_id = {APPLICATION_ID}")
+            db.execute(f"PRAGMA user_version = {number}")
+        except (OSError, sqlite3.Error, RefboundError) as error:
+            raise RefboundError(f"migration {name} failed: {error}") from error
+
+
+def initialize(path: Path, *, api: bool = False) -> str:
     with connection(path, "rwc") as db:
         with transaction(db, write=True):
-            version = schema_version(db)
-            for number, name in enumerate(MIGRATIONS[version:], start=version + 1):
-                script = Path(__file__).with_name("migrations").joinpath(name).read_text("utf-8")
-                try:
-                    _apply_sql(db, script)
-                    check_database(db)
-                    db.execute(f"PRAGMA application_id = {APPLICATION_ID}")
-                    db.execute(f"PRAGMA user_version = {number}")
-                except (sqlite3.Error, RefboundError) as error:
-                    raise RefboundError(f"migration {name} failed: {error}") from error
-        # Journal mode cannot change inside a transaction. SQLite reports the mode it
-        # actually supports, including fallback on filesystems where WAL is unavailable.
+            migrate(db, SCHEMA_VERSION if api else BASE_SCHEMA_VERSION)
+        # SQLite reports the effective journal mode. The setting is outside the transaction.
         mode: str = db.execute("PRAGMA journal_mode = WAL").fetchone()[0]
         return mode

@@ -8,7 +8,7 @@ from pathlib import Path
 from time import monotonic
 from typing import Literal
 
-from refbound.database import SCHEMA_VERSION, connection, transaction
+from refbound.database import BASE_SCHEMA_VERSION, connection, schema_version, transaction
 from refbound.embeddings import REPRESENTATION, Embedded
 from refbound.inputs import InputError, Limits, RefboundError
 from refbound.policy import (
@@ -90,7 +90,7 @@ class QueryResult:
     candidate_count: int
     channel_counts: dict[str, int]
     response_schema_version: int = RESPONSE_SCHEMA_VERSION
-    database_schema_version: int = SCHEMA_VERSION
+    database_schema_version: int = BASE_SCHEMA_VERSION
     reranker_fingerprint: str | None = None
     policy_fingerprint: str | None = None
     calibration_scope: str | None = None
@@ -104,7 +104,14 @@ class RetrievalError(RefboundError):
         self.code = code
 
 
-def bm25_matches(db: sqlite3.Connection, snapshot: int, expression: str, limit: int) -> list[Match]:
+def bm25_matches(
+    db: sqlite3.Connection,
+    snapshot: int,
+    expression: str,
+    limit: int,
+    *,
+    migration_docs: bool = False,
+) -> list[Match]:
     if not expression:
         return []
     matches: dict[str, Match] = {}
@@ -117,10 +124,13 @@ def bm25_matches(db: sqlite3.Connection, snapshot: int, expression: str, limit: 
         JOIN occurrences o ON o.id = f.rowid
         LEFT JOIN source_files s ON s.id = o.file_id
         WHERE occurrence_fts MATCH ? AND o.snapshot_id = ?
+          AND (NOT ? OR lower(s.path) LIKE '%changelog%' OR lower(s.path) LIKE '%migration%'
+                     OR lower(s.path) LIKE '%upgrade%' OR lower(s.path) LIKE '%release%'
+                     OR lower(s.path) LIKE '%changes%')
         ORDER BY 3 ASC, o.chunk_sha256, s.path COLLATE BINARY, o.start_byte
         LIMIT ?
         """,
-        (expression, snapshot, Limits().chunks + 1),
+        (expression, snapshot, migration_docs, Limits().chunks + 1),
     ):
         if valid != 1 or not math.isfinite(score):
             raise RetrievalError(
@@ -254,10 +264,13 @@ def query(
     representation: Representation = REPRESENTATION,
     include_symbols: bool = True,
     trust: TrustRun | None = None,
+    migration_docs: bool = False,
 ) -> QueryResult:
     raw_question = _question(question)
     if mode not in {"hybrid", "bm25", "dense"}:
         raise InputError("retrieval mode must be hybrid, bm25, or dense")
+    if migration_docs and (mode != "bm25" or trust is not None):
+        raise InputError("migration documentation requires lexical retrieval without a policy")
     cap = settings.result_limit if result_limit is None else result_limit
     if type(cap) is not int or not 1 <= cap <= 30:
         raise InputError("query result limit must be an integer from 1 to 30")
@@ -265,6 +278,7 @@ def query(
     resolution = resolve_version(package, pin, lockfile)
     scope = None
     fingerprint = None
+    database_version = BASE_SCHEMA_VERSION
 
     def response(
         verdict: str,
@@ -274,7 +288,7 @@ def query(
         counts: dict[str, int] | None = None,
     ) -> QueryResult:
         return QueryResult(
-            SCHEMA_VERSION,
+            database_version,
             requested_package,
             requested_version,
             scope,
@@ -286,6 +300,7 @@ def query(
             evidence,
             count,
             counts or {},
+            database_schema_version=database_version,
         )
 
     if resolution.target is None:
@@ -305,6 +320,7 @@ def query(
         return int(ticks > 5000)
 
     with connection(path) as db, transaction(db):
+        database_version = schema_version(db)
         db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 8 * 1024 * 1024)
         db.set_progress_handler(sql_budget, 1000)
         try:
@@ -342,7 +358,9 @@ def query(
                         db, scope, rep_id, count, embedded.vector, settings
                     )
             if mode != "dense":
-                channels["bm25"] = bm25_matches(db, scope.snapshot_id, expression, candidate_cap)
+                channels["bm25"] = bm25_matches(
+                    db, scope.snapshot_id, expression, candidate_cap, migration_docs=migration_docs
+                )
             if mode == "hybrid" and include_symbols:
                 channels["symbol"] = symbol_matches(
                     db, scope.snapshot_id, identifiers, candidate_cap

@@ -1,6 +1,6 @@
 # Refbound
 
-Refbound stores committed Markdown and retrieves source evidence for an exact package version. It verifies citations against original bytes, ranks candidates with local models, and applies a development-calibrated evidence policy.
+Refbound stores committed Markdown and retrieves source evidence for an exact package version. It verifies citations against original bytes, ranks candidates with local models, and applies a development-calibrated evidence policy. It also compares statically observed Python API declarations between exact versions.
 
 ## Local commands
 
@@ -70,6 +70,9 @@ candidate_limit = 20
 batch_size = 4
 threads = 1
 time_budget_seconds = 15
+
+[api]
+analysis_seconds = 20
 ```
 
 The default index is `refbound.sqlite3` and the default model root is `.refbound-models/`. Explicit relative paths in the TOML file are relative to that file. Global `--model-root` overrides the model path. Candidate counts are capped at 100 per retrieval channel, 20 for reranking, and 30 for the final response. `[evidence].policy` accepts an optional local policy path. Changing ranking or reranking settings requires a compatible policy.
@@ -112,6 +115,27 @@ Warnings identify suspicious content patterns and keep the original quote intact
 
 The caps bound prepared source, text, and metadata on an 8 GB laptop. Preparation keeps only the current file's parser state and uses a temporary Git directory containing at most 64 KiB of source configuration plus the isolated repository metadata. Tree listings and raw tree reads each have an aggregate 8 MiB cap. The importer also caps tree entries at 25,000, object-store entries at 200,000, packed refs at 2 MiB, and child stderr at 8 KiB. Configurable keys match the `Limits` fields in [inputs.py](src/refbound/inputs.py). A failed limit check leaves the existing index intact.
 
+## Static Python API comparison
+
+Index the documentation bindings for both versions first. Then explicitly build the API inventories from a local Git object store containing the exact indexed commits.
+
+```sh
+uv run --locked --offline refbound --db evidence.sqlite3 \
+  build-api httpx --version 0.27.2 --repo /path/to/httpx --import-package httpx
+uv run --locked --offline refbound --db evidence.sqlite3 \
+  build-api httpx --version 0.28.1 --repo /path/to/httpx --import-package httpx
+uv run --locked --offline refbound --db evidence.sqlite3 \
+  compare httpx 0.27.2 0.28.1 httpx.Client
+```
+
+`build-api` selects committed `.py` and `.pyi` files in the chosen import package. It detects a unique flat or `src/` layout. Use `--source-root` or `[api].source_root` for a specific repository-relative root. A differently named import requires matching distribution metadata in the commit and an explicit `--import-package`. An optional `--repository` checks the identifier recorded at ingestion. `[api].analysis_seconds` can set the worker deadline from 1 to 60 seconds. The Git file and byte limits also apply to this build.
+
+The first successful build upgrades a schema 1 database to schema 2 in the same transaction as publication. `init --api` prepares schema 2 ahead of time. Ordinary Markdown ingestion does not build APIs. `inspect` reports ready inventories per version with completeness and diagnostics.
+
+`compare` returns JSON with independent `from` and `to` scopes, static status, changes and evidence spans. The supported scope includes public modules, functions, classes, declared constructors and methods, properties, attributes and locally resolvable exports. A conditional definition, missing inheritance information, or an unresolved runtime export can produce `UNKNOWN`. A removal cites the old declaration and reports the static absence basis for the target. An unchanged signature establishes only that the supported structural checks found no differences.
+
+Pass `--migration-docs` to add up to three separately reported lexical references per version from migration guides, changelogs or release notes. These are ranked references with sufficiency unassessed. Structural comparison and this optional search work without model artifacts. Save an API citation object from an endpoint's `evidence` array and pass it to `verify-citation` with the original version. Python API citations use `refbound:a1:` and Markdown citations continue to use `refbound:c1:`.
+
 ## Development
 
 ```sh
@@ -124,7 +148,7 @@ uv run --locked pytest
 git diff --check
 ```
 
-Tests use synthetic repositories and run offline after dependencies are installed. See [M3 verification](docs/m3-verification.md) for the paired calibration results, source review and resource measurements.
+Tests use synthetic repositories and run offline after dependencies are installed. See [M3 verification](docs/m3-verification.md) for evidence calibration and [M4 verification](docs/m4-verification.md) for static API safety, compatibility results and resource measurements.
 
 - [Specification and evaluation protocol](SPEC.md)
 - [Security requirements](SECURITY.md)

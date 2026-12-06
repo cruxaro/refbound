@@ -6,8 +6,9 @@ import sqlite3
 from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from refbound.database import SCHEMA_VERSION, check_database, connection, transaction
+from refbound.database import check_database, connection, schema_version, transaction
 from refbound.git_source import Snapshot, git_object_digest, prepare_snapshot, safe_source_path
 from refbound.inputs import (
     InputError,
@@ -18,6 +19,9 @@ from refbound.inputs import (
     repository_key,
 )
 from refbound.markdown import Document, line_offsets, retrieval_text
+
+if TYPE_CHECKING:
+    from refbound.api_store import BuildResult
 
 
 @dataclass(frozen=True)
@@ -52,6 +56,7 @@ class Inventory:
     representations: int
     embeddings: int
     vector_partitions: int
+    api_snapshots: tuple["BuildResult", ...] = ()
 
 
 _BINDINGS = """
@@ -291,6 +296,7 @@ def ingest(
 
 
 def inspect(db: sqlite3.Connection) -> Inventory:
+    from refbound.api_store import api_inventory
     from refbound.vectors import validate_vectors
 
     with transaction(db):
@@ -368,7 +374,17 @@ def inspect(db: sqlite3.Connection) -> Inventory:
                    (SELECT count(*) FROM embeddings), (SELECT count(*) FROM vector_coverage)
             """
         ).fetchone()
-        return Inventory(SCHEMA_VERSION, mode, stats, *counts)
+        chunks, representations, embeddings, partitions = counts
+        return Inventory(
+            schema_version(db),
+            mode,
+            stats,
+            chunks,
+            representations,
+            embeddings,
+            partitions,
+            api_inventory(db),
+        )
 
 
 @dataclass(frozen=True)

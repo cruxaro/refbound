@@ -5,6 +5,7 @@ import re
 import selectors
 import stat
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass
 from hashlib import new
 from pathlib import Path
@@ -28,6 +29,20 @@ class Snapshot:
     commit: str
     source_ref: str
     documents: tuple[Document, ...]
+
+
+@dataclass(frozen=True)
+class GitBlob:
+    path: str
+    oid: str
+    raw: bytes
+
+
+@dataclass(frozen=True)
+class GitSnapshot:
+    commit: str
+    source_ref: str
+    blobs: tuple[GitBlob, ...]
 
 
 def _run_git(
@@ -253,9 +268,7 @@ def safe_source_path(path: str) -> bool:
     )
 
 
-def _tree_files(
-    tree: bytes, oid_length: int, limits: Limits
-) -> tuple[list[tuple[str, str, int]], set[str]]:
+def _tree_files(tree: bytes, oid_length: int) -> tuple[list[tuple[str, str, int]], set[str]]:
     if tree and not tree.endswith(b"\0"):
         raise RefboundError("malformed Git tree listing")
     files: list[tuple[str, str, int]] = []
@@ -282,16 +295,7 @@ def _tree_files(
             continue
         if mode not in {b"100644", b"100755"} or kind != b"blob" or not raw_size.isdigit():
             raise RefboundError(f"unsupported Git tree entry at {path!r}; use regular files")
-        if not path.lower().endswith((".md", ".markdown")):
-            continue
-        size = int(raw_size)
-        if size > limits.file_bytes:
-            raise RefboundError(f"{path!r} exceeds the {limits.file_bytes}-byte file limit")
-        files.append((path, oid, size))
-        if len(files) > limits.files:
-            raise RefboundError(f"snapshot exceeds the {limits.files}-file limit")
-    if sum(size for _, _, size in files) > limits.snapshot_bytes:
-        raise RefboundError(f"snapshot exceeds the {limits.snapshot_bytes}-byte source limit")
+        files.append((path, oid, int(raw_size)))
     return sorted(files), trees
 
 
@@ -314,7 +318,11 @@ def _validate_raw_tree(tree: bytes, oid_width: int) -> None:
         offset = end + 1 + oid_width
 
 
-def prepare_snapshot(repo: Path, ref: str, limits: Limits) -> Snapshot:
+def read_snapshot(
+    repo: Path, ref: str, limits: Limits, select: Callable[[tuple[str, ...]], set[str]]
+) -> GitSnapshot:
+    """Select regular paths from a verified Git tree, then verify and bound their blobs."""
+
     _check_ref(ref)
     deadline = monotonic() + limits.prepare_seconds
     executable = which("git", path=_GIT_PATH)
@@ -405,7 +413,7 @@ def prepare_snapshot(repo: Path, ref: str, limits: Limits) -> Snapshot:
             raise RefboundError("invalid Git commit object digest or root tree")
         root_tree = _read_oid(header[5:], length)
         tree = git("ls-tree", "-r", "-t", "-l", "-z", "--full-tree", commit, limit=_TREE_BYTES)
-        files, tree_oids = _tree_files(tree, length, limits)
+        files, tree_oids = _tree_files(tree, length)
         tree_budget = _TREE_BYTES
         for tree_oid in sorted(tree_oids | {root_tree}):
             raw_tree = git("cat-file", "tree", tree_oid, limit=tree_budget)
@@ -413,15 +421,41 @@ def prepare_snapshot(repo: Path, ref: str, limits: Limits) -> Snapshot:
             if git_object_digest(algorithm, "tree", raw_tree) != tree_oid:
                 raise RefboundError("invalid Git tree object digest")
             _validate_raw_tree(raw_tree, length // 2)
-        documents: list[Document] = []
-        remaining = limits.chunks
-        for path, blob_oid, size in files:
+        wanted = select(tuple(path for path, _, _ in files))
+        selected = [(path, oid, size) for path, oid, size in files if path in wanted]
+        if len(selected) != len(wanted):
+            raise RefboundError("selection requested a path outside the verified Git tree")
+        if len(selected) > limits.files:
+            raise RefboundError(f"snapshot exceeds the {limits.files}-file limit")
+        if sum(size for _, _, size in selected) > limits.snapshot_bytes:
+            raise RefboundError(f"snapshot exceeds the {limits.snapshot_bytes}-byte source limit")
+        blobs = []
+        for path, blob_oid, size in selected:
+            if size > limits.file_bytes:
+                raise RefboundError(f"{path!r} exceeds the {limits.file_bytes}-byte file limit")
             raw = git("cat-file", "blob", blob_oid, limit=size)
             if len(raw) != size or git_object_digest(algorithm, "blob", raw) != blob_oid:
                 raise RefboundError(f"Git blob size or object digest mismatch for {path!r}")
-            document = parse_document(path, blob_oid, raw, limits, remaining)
-            documents.append(document)
-            remaining -= len(document.chunks)
+            blobs.append(GitBlob(path, blob_oid, raw))
         if monotonic() >= deadline:
             raise RefboundError("Git snapshot preparation deadline exceeded")
-    return Snapshot(commit, source_ref, tuple(documents))
+    return GitSnapshot(commit, source_ref, tuple(blobs))
+
+
+def prepare_snapshot(repo: Path, ref: str, limits: Limits) -> Snapshot:
+    deadline = monotonic() + limits.prepare_seconds
+    snapshot = read_snapshot(
+        repo,
+        ref,
+        limits,
+        lambda paths: {path for path in paths if path.lower().endswith((".md", ".markdown"))},
+    )
+    documents = []
+    remaining = limits.chunks
+    for blob in snapshot.blobs:
+        document = parse_document(blob.path, blob.oid, blob.raw, limits, remaining)
+        documents.append(document)
+        remaining -= len(document.chunks)
+        if monotonic() >= deadline:
+            raise RefboundError("Git snapshot preparation deadline exceeded")
+    return Snapshot(snapshot.commit, snapshot.source_ref, tuple(documents))

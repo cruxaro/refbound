@@ -8,13 +8,14 @@ import tomllib
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from refbound.database import SCHEMA_VERSION, connection, initialize
+from refbound.api_store import ApiLimits, ApiReference, build_api, verify_api_citation
+from refbound.database import connection, initialize, schema_version
 from refbound.embeddings import REPRESENTATION, ModelSettings, embedding_runtime
 from refbound.inputs import InputError, Limits, RefboundError
 from refbound.materialize import materialize
 from refbound.model_artifacts import EMBEDDING, RERANKER, provision
 from refbound.policy import DEFAULT_POLICY
-from refbound.ranking import RetrievalSettings
+from refbound.ranking import RetrievalSettings, symbol_score
 from refbound.reranker import RERANKER_FINGERPRINT, RerankSettings, reranking_runtime
 from refbound.retrieval import TrustRun, query
 from refbound.store import CitationReference, ingest, inspect, list_versions, verify_citation
@@ -30,6 +31,8 @@ class Settings:
     retrieval: RetrievalSettings
     reranker: RerankSettings
     policy: Path
+    api: ApiLimits
+    api_root: str | None
 
 
 def _settings(args: argparse.Namespace) -> Settings:
@@ -39,6 +42,8 @@ def _settings(args: argparse.Namespace) -> Settings:
     retrieval = RetrievalSettings()
     reranker = RerankSettings()
     policy = DEFAULT_POLICY
+    api = ApiLimits()
+    api_root = None
     if args.config is not None:
         try:
             with args.config.open("rb") as file:
@@ -48,9 +53,9 @@ def _settings(args: argparse.Namespace) -> Settings:
             data = tomllib.loads(raw.decode("utf-8"))
         except (OSError, ValueError) as error:
             raise InputError(f"cannot read configuration: {error}") from error
-        if data.keys() - {"index", "limits", "model", "retrieval", "reranker", "evidence"}:
+        if data.keys() - {"index", "limits", "model", "retrieval", "reranker", "evidence", "api"}:
             raise InputError(
-                "use [index], [limits], [model], [retrieval], [reranker], or [evidence]"
+                "use [index], [limits], [model], [retrieval], [reranker], [evidence], or [api]"
             )
         index = data.get("index", {})
         if not isinstance(index, dict) or index.keys() - {"path"}:
@@ -67,6 +72,13 @@ def _settings(args: argparse.Namespace) -> Settings:
         retrieval_options = data.get("retrieval", {})
         rerank_options = data.get("reranker", {})
         evidence = data.get("evidence", {})
+        api_options = data.get("api", {})
+        if not isinstance(api_options, dict):
+            raise InputError("[api] must be a TOML table")
+        if "source_root" in api_options:
+            api_root = api_options.pop("source_root")
+            if not isinstance(api_root, str):
+                raise InputError("api.source_root must be a repository-relative string")
         if not all(
             isinstance(item, dict)
             for item in (
@@ -94,12 +106,20 @@ def _settings(args: argparse.Namespace) -> Settings:
             model = ModelSettings(**model_options)
             retrieval = RetrievalSettings(**retrieval_options)
             reranker = RerankSettings(**rerank_options)
+            api = ApiLimits(**api_options)
         except TypeError as error:
             raise InputError(f"invalid configuration setting: {error}") from error
     if args.model_root is not None:
         model = ModelSettings(args.model_root, model.batch_size, model.threads)
     return Settings(
-        args.db if args.db is not None else database, limits, model, retrieval, reranker, policy
+        args.db if args.db is not None else database,
+        limits,
+        model,
+        retrieval,
+        reranker,
+        policy,
+        api,
+        api_root,
     )
 
 
@@ -115,7 +135,8 @@ def _parser() -> argparse.ArgumentParser:
         "--db", type=Path, help="SQLite file (overrides config; default refbound.sqlite3)"
     )
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("init", help="initialize or migrate a database")
+    init = commands.add_parser("init", help="initialize or migrate a database")
+    init.add_argument("--api", action="store_true", help="enable static API storage")
     index = commands.add_parser("ingest", help="publish a committed local Git snapshot")
     index.add_argument("--repo", type=Path, required=True, help="local Git repository root")
     index.add_argument("--repository", required=True, help="repository identity as namespace/name")
@@ -148,6 +169,25 @@ def _parser() -> argparse.ArgumentParser:
         "--policy", type=Path, help="select a compatible calibrated evidence policy"
     )
     search.add_argument("--diagnostic-candidates", action="store_true")
+    api = commands.add_parser("build-api", help="build a static API snapshot from committed Python")
+    api.add_argument("package")
+    api.add_argument("--version", required=True)
+    api.add_argument("--repo", type=Path, required=True)
+    api.add_argument("--import-package", required=True)
+    api.add_argument("--source-root")
+    api.add_argument("--repository")
+    comparison = commands.add_parser(
+        "compare", help="compare a public symbol at two exact versions"
+    )
+    comparison.add_argument("package")
+    comparison.add_argument("from_version")
+    comparison.add_argument("to_version")
+    comparison.add_argument("symbol")
+    comparison.add_argument(
+        "--migration-docs",
+        action="store_true",
+        help="also find version-scoped migration and release references",
+    )
     verify = commands.add_parser("verify-citation", help="verify one exported citation")
     verify.add_argument("package")
     verify.add_argument("--version", required=True)
@@ -155,7 +195,7 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _citation_input(name: str) -> tuple[CitationReference, str]:
+def _citation_input(name: str) -> tuple[CitationReference | ApiReference, str]:
     try:
         if name == "-":
             raw = sys.stdin.buffer.read(524289)
@@ -168,11 +208,58 @@ def _citation_input(name: str) -> tuple[CitationReference, str]:
         if len(raw) > 524288:
             raise InputError("citation input exceeds 512 KiB")
         supplied = json.loads(raw)
-        return CitationReference(**supplied["reference"]), supplied["quote"]
-    except (OSError, TypeError, ValueError, KeyError, RecursionError) as error:
+        reference = supplied["reference"]
+        identifier = reference.get("reference_id", "")
+        constructor = (
+            ApiReference
+            if isinstance(identifier, str) and identifier.startswith("refbound:a1:")
+            else CitationReference
+        )
+        return constructor(**reference), supplied["quote"]
+    except (OSError, TypeError, ValueError, KeyError, AttributeError, RecursionError) as error:
         raise InputError(
             "provide an exported citation object with its reference and quote"
         ) from error
+
+
+def _migration_documentation(
+    db_path: Path,
+    package: str,
+    version: str,
+    identifiers: frozenset[str],
+    settings: RetrievalSettings,
+) -> dict[str, object]:
+    result = query(
+        db_path,
+        package,
+        " ".join(sorted(identifiers)),
+        pin=version,
+        mode="bm25",
+        result_limit=30,
+        settings=settings,
+        migration_docs=True,
+    )
+    selected = []
+    for evidence in result.evidence:
+        # The lexical channel's preferred occurrence was matched inside a migration path.
+        item = evidence.occurrences[0]
+        if score := symbol_score(item.quote, identifiers):
+            selected.append((score, item))
+    selected.sort(key=lambda match: -match[0])
+    return {
+        "requested_version": version,
+        "scope": {
+            "package": result.scope.package,
+            "version": result.scope.version,
+            "repository": result.scope.repository,
+            "commit": result.scope.commit,
+        }
+        if result.scope is not None
+        else None,
+        "references": [asdict(item) for _, item in selected[:3]],
+        "diagnostics": [asdict(diagnostic) for diagnostic in result.diagnostics],
+        "sufficiency": "not_assessed",
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -182,7 +269,9 @@ def main(argv: list[str] | None = None) -> int:
         settings = _settings(args)
         db_path = settings.database
         if args.command == "init":
-            result = {"schema_version": SCHEMA_VERSION, "journal_mode": initialize(db_path)}
+            mode = initialize(db_path, api=args.api)
+            with connection(db_path) as db:
+                result = {"schema_version": schema_version(db), "journal_mode": mode}
         elif args.command == "ingest":
             binding = ingest(
                 db_path,
@@ -256,10 +345,59 @@ def main(argv: list[str] | None = None) -> int:
             result = asdict(response)
             if response.verdict == "RETRIEVAL_UNAVAILABLE":
                 exit_code = 1
+        elif args.command == "build-api":
+            result = asdict(
+                build_api(
+                    db_path,
+                    args.package,
+                    args.version,
+                    args.repo,
+                    args.import_package,
+                    source_root=args.source_root
+                    if args.source_root is not None
+                    else settings.api_root,
+                    repository=args.repository,
+                    limits=settings.limits,
+                    settings=settings.api,
+                )
+            )
+        elif args.command == "compare":
+            from refbound.api_compare import compare
+
+            report = compare(db_path, args.package, args.from_version, args.to_version, args.symbol)
+            result = asdict(report)
+            result["from"] = result.pop("before")
+            result["to"] = result.pop("after")
+            if args.migration_docs:
+                names = [report.symbol.rsplit(".", 1)[-1]]
+                names.extend(
+                    change.subject.rsplit(".", 1)[-1]
+                    for change in report.changes
+                    if change.label.startswith("PARAMETER_") or change.label == "DEFAULT_CHANGED"
+                )
+                identifiers = frozenset(list(dict.fromkeys(names))[:8])
+                result["migration_documentation"] = [
+                    _migration_documentation(
+                        db_path,
+                        args.package,
+                        endpoint.requested_version,
+                        identifiers,
+                        settings.retrieval,
+                    )
+                    for endpoint in (report.before, report.after)
+                ]
+            if any(
+                endpoint.completeness == "invalid" for endpoint in (report.before, report.after)
+            ):
+                exit_code = 1
         elif args.command == "verify-citation":
             try:
                 ref, quote = _citation_input(args.citation)
-                citation = verify_citation(db_path, args.package, args.version, ref, quote)
+                citation = (
+                    verify_api_citation(db_path, args.package, args.version, ref, quote)
+                    if isinstance(ref, ApiReference)
+                    else verify_citation(db_path, args.package, args.version, ref, quote)
+                )
                 result = {"citation_status": "verified", "citation": asdict(citation)}
             except InputError as error:
                 result = {
