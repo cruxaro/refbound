@@ -20,6 +20,9 @@ dependencies = [
     "sqlite-vec",
 ]
 
+[project.scripts]
+refbound = "refbound.cli:main"
+
 [dependency-groups]
 dev = ["mypy", "pytest", "ruff"]
 

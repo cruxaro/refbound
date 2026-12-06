@@ -1,0 +1,369 @@
+"""Publish source occurrences and resolve exact bindings."""
+
+import sqlite3
+from dataclasses import dataclass
+from hashlib import sha256
+from pathlib import Path
+
+from refbound.database import SCHEMA_VERSION, check_database, connection, transaction
+from refbound.git_source import Snapshot, git_object_digest, prepare_snapshot
+from refbound.inputs import (
+    InputError,
+    Limits,
+    PackageVersion,
+    RefboundError,
+    exact_version,
+    repository_key,
+)
+from refbound.markdown import Document, line_offsets, retrieval_text
+
+
+@dataclass(frozen=True)
+class Binding:
+    package: str
+    version: str
+    snapshot_id: int
+    repository: str
+    commit: str
+    requested_ref: str
+    source_ref: str
+    provenance: str
+
+
+@dataclass(frozen=True)
+class SnapshotStats:
+    snapshot_id: int
+    repository: str
+    commit: str
+    files: int
+    source_bytes: int
+    occurrences: int
+    distinct_chunks: int
+
+
+@dataclass(frozen=True)
+class Inventory:
+    schema_version: int
+    journal_mode: str
+    snapshots: list[SnapshotStats]
+    distinct_chunks: int
+    representations: int
+    embeddings: int
+    vector_partitions: int
+
+
+_BINDINGS = """
+    SELECT b.package, b.version, b.snapshot_id, r.repository_key, s.commit_oid,
+           b.requested_ref, b.source_ref, b.provenance
+    FROM version_bindings b
+    JOIN snapshots s ON s.id = b.snapshot_id
+    JOIN repositories r ON r.id = s.repository_id
+"""
+
+
+def lookup_version(db: sqlite3.Connection, package: str, version: str) -> Binding | None:
+    target = exact_version(package, version)
+    row = db.execute(
+        _BINDINGS + "WHERE b.package = ? AND b.version_key = ?",
+        (target.package, target.version_key),
+    ).fetchone()
+    return Binding(*row) if row else None
+
+
+def list_versions(db: sqlite3.Connection) -> list[Binding]:
+    return [Binding(*row) for row in db.execute(_BINDINGS + "ORDER BY b.package, b.version_key")]
+
+
+def _insert_document(db: sqlite3.Connection, snapshot_id: int, document: Document) -> None:
+    file_id = db.execute(
+        """
+        INSERT INTO source_files(snapshot_id, path, blob_oid, sha256, original)
+        VALUES (?, ?, ?, ?, ?) RETURNING id
+        """,
+        (snapshot_id, document.path, document.blob_oid, document.sha256, document.raw),
+    ).fetchone()[0]
+    headings: list[tuple[int, str]] = []
+    for heading in document.headings:
+        parent_id, prefix = headings[heading.parent] if heading.parent is not None else (None, "")
+        heading_id = db.execute(
+            """
+            INSERT INTO headings(file_id, parent_id, level, title, line)
+            VALUES (?, ?, ?, ?, ?) RETURNING id
+            """,
+            (file_id, parent_id, heading.level, heading.title, heading.line),
+        ).fetchone()[0]
+        # Keep full titles in headings. Bound the derived FTS copy per hierarchy level.
+        headings.append((heading_id, _breadcrumb(prefix, heading.title)))
+
+    for chunk in document.chunks:
+        original = document.raw[chunk.start_byte : chunk.end_byte]
+        existing = db.execute(
+            "SELECT original FROM chunks WHERE sha256 = ?", (chunk.sha256,)
+        ).fetchone()
+        if existing is None:
+            db.execute("INSERT INTO chunks VALUES (?, ?)", (chunk.sha256, original))
+        elif existing[0] != original:
+            raise RefboundError(f"chunk SHA-256 collision or corrupt content in {document.path!r}")
+        heading_id, breadcrumb = (
+            headings[chunk.heading] if chunk.heading is not None else (None, "")
+        )
+        occurrence_id = db.execute(
+            """
+            INSERT INTO occurrences(
+                snapshot_id, file_id, chunk_sha256, heading_id, start_byte, end_byte,
+                start_line, end_line, text, heading_text
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
+            """,
+            (
+                snapshot_id,
+                file_id,
+                chunk.sha256,
+                heading_id,
+                chunk.start_byte,
+                chunk.end_byte,
+                chunk.start_line,
+                chunk.end_line,
+                chunk.text,
+                breadcrumb,
+            ),
+        ).fetchone()[0]
+        db.execute(
+            """
+            INSERT INTO occurrence_fts(rowid, text, heading_text, snapshot_id)
+            SELECT id, text, heading_text, snapshot_id FROM occurrences WHERE id = ?
+            """,
+            (occurrence_id,),
+        )
+
+
+def _breadcrumb(prefix: str, title: str) -> str:
+    return f"{prefix}\n{title[:128]}" if prefix else title[:128]
+
+
+def _validate_snapshot(db: sqlite3.Connection, snapshot_id: int) -> None:
+    commit = db.execute("SELECT commit_oid FROM snapshots WHERE id = ?", (snapshot_id,)).fetchone()[
+        0
+    ]
+    algorithm = "sha256" if len(commit) == 64 else "sha1"
+    for file_id, path, raw, digest, blob in db.execute(
+        "SELECT id, path, original, sha256, blob_oid FROM source_files WHERE snapshot_id = ?",
+        (snapshot_id,),
+    ):
+        if sha256(raw).hexdigest() != digest or git_object_digest(algorithm, "blob", raw) != blob:
+            raise RefboundError(f"source digest mismatch for {path!r}")
+        try:
+            raw.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise RefboundError(f"invalid stored UTF-8 for {path!r}") from error
+        offsets = line_offsets(raw)
+        heading_stack: list[tuple[int, int, str]] = []
+        headings: dict[int, tuple[int, str]] = {}
+        for row_id, parent, level, title, line in db.execute(
+            "SELECT id, parent_id, level, title, line FROM headings "
+            "WHERE file_id = ? ORDER BY line",
+            (file_id,),
+        ):
+            while heading_stack and heading_stack[-1][1] >= level:
+                heading_stack.pop()
+            parent_id, _, prefix = heading_stack[-1] if heading_stack else (None, 0, "")
+            if parent != parent_id or not 1 <= line < len(offsets):
+                raise RefboundError(f"invalid stored heading hierarchy in {path!r}")
+            breadcrumb = _breadcrumb(prefix, title)
+            headings[row_id] = (line, breadcrumb)
+            heading_stack.append((row_id, level, breadcrumb))
+
+        previous_end = 0
+        for row in db.execute(
+            """
+            SELECT o.start_byte, o.end_byte, o.start_line, o.end_line, c.original, c.sha256,
+                   o.heading_id, o.text, o.heading_text, f.text, f.heading_text, f.snapshot_id,
+                   (SELECT h.id FROM headings h
+                    WHERE h.file_id = o.file_id AND h.line <= o.start_line
+                    ORDER BY h.line DESC LIMIT 1)
+            FROM occurrences o JOIN chunks c ON c.sha256 = o.chunk_sha256
+            LEFT JOIN occurrence_fts f ON f.rowid = o.id
+            WHERE o.file_id = ? ORDER BY o.start_byte
+            """,
+            (file_id,),
+        ):
+            start, end, first, last, original, chunk_digest, heading_id, body, heading, *index = row
+            fts_body, fts_heading, fts_snapshot, nearest_heading = index
+            heading_line, breadcrumb = headings.get(heading_id, (0, ""))
+            if (
+                not previous_end <= start < end <= len(raw)
+                or not 1 <= first <= last < len(offsets)
+                or (start, end) != (offsets[first - 1], offsets[last])
+                or raw[start:end] != original
+                or sha256(original).hexdigest() != chunk_digest
+                or heading_line > first
+                or heading_id != nearest_heading
+                or heading != breadcrumb
+                or body != retrieval_text(original)
+            ):
+                raise RefboundError(f"invalid occurrence provenance in {path!r} at byte {start}")
+            if (fts_body, fts_heading, fts_snapshot) != (body, heading, snapshot_id):
+                raise RefboundError(f"FTS5 occurrence mismatch in {path!r} at byte {start}")
+            previous_end = end
+
+
+def publish_snapshot(
+    db: sqlite3.Connection,
+    repository: str,
+    target: PackageVersion,
+    requested_ref: str,
+    prepared: Snapshot,
+) -> Binding:
+    with transaction(db, write=True):
+        bound = lookup_version(db, target.package, target.version)
+        if bound is not None:
+            if (bound.repository, bound.commit) != (repository, prepared.commit):
+                raise RefboundError(
+                    f"{bound.package} {bound.version} already binds to "
+                    f"{bound.repository}@{bound.commit}"
+                )
+            return bound
+
+        db.execute(
+            "INSERT INTO repositories(repository_key) VALUES (?) ON CONFLICT DO NOTHING",
+            (repository,),
+        )
+        repository_id = db.execute(
+            "SELECT id FROM repositories WHERE repository_key = ?", (repository,)
+        ).fetchone()[0]
+        row = db.execute(
+            "SELECT id FROM snapshots WHERE repository_id = ? AND commit_oid = ?",
+            (repository_id, prepared.commit),
+        ).fetchone()
+        if row is None:
+            snapshot_id = db.execute(
+                "INSERT INTO snapshots(repository_id, commit_oid) VALUES (?, ?) RETURNING id",
+                (repository_id, prepared.commit),
+            ).fetchone()[0]
+            for document in prepared.documents:
+                _insert_document(db, snapshot_id, document)
+        else:
+            snapshot_id = row[0]
+        _validate_snapshot(db, snapshot_id)
+        db.execute(
+            """
+            INSERT INTO version_bindings(
+                package, version_key, version, snapshot_id, requested_ref, source_ref, provenance
+            ) VALUES (?, ?, ?, ?, ?, ?, 'local_git_assertion')
+            """,
+            (
+                target.package,
+                target.version_key,
+                target.version,
+                snapshot_id,
+                requested_ref,
+                prepared.source_ref,
+            ),
+        )
+        return Binding(
+            target.package,
+            target.version,
+            snapshot_id,
+            repository,
+            prepared.commit,
+            requested_ref,
+            prepared.source_ref,
+            "local_git_assertion",
+        )
+
+
+def ingest(
+    database: Path,
+    repo: Path,
+    repository: str,
+    ref: str,
+    package: str,
+    version: str,
+    limits: Limits,
+) -> Binding:
+    identity = repository_key(repository)
+    target = exact_version(package, version)
+    # Git reads and Markdown parsing finish before any write lock is acquired.
+    prepared = prepare_snapshot(repo, ref, limits)
+    with connection(database, "rw") as db:
+        return publish_snapshot(db, identity, target, ref, prepared)
+
+
+def inspect(db: sqlite3.Connection) -> Inventory:
+    from refbound.vectors import validate_vectors
+
+    with transaction(db):
+        check_database(db)
+        if db.execute(
+            """
+            SELECT 1 FROM occurrence_fts f
+            LEFT JOIN occurrences o ON o.id = f.rowid WHERE o.id IS NULL LIMIT 1
+            """
+        ).fetchone():
+            raise RefboundError("FTS5 contains an orphan occurrence row")
+        if db.execute(
+            """
+            SELECT 1 FROM snapshots s WHERE NOT EXISTS (
+                SELECT 1 FROM version_bindings b WHERE b.snapshot_id = s.id
+            ) LIMIT 1
+            """
+        ).fetchone():
+            raise RefboundError("database contains an unpublished snapshot")
+        if db.execute(
+            """
+            SELECT 1 FROM chunks c WHERE NOT EXISTS (
+                SELECT 1 FROM occurrences o WHERE o.chunk_sha256 = c.sha256
+            ) LIMIT 1
+            """
+        ).fetchone():
+            raise RefboundError("database contains a chunk without an occurrence")
+        for package, version, key in db.execute(
+            "SELECT package, version, version_key FROM version_bindings"
+        ):
+            try:
+                canonical = exact_version(package, version)
+            except InputError as error:
+                raise RefboundError("database contains an invalid version binding") from error
+            if (canonical.package, canonical.version, canonical.version_key) != (
+                package,
+                version,
+                key,
+            ):
+                raise RefboundError("database contains a noncanonical version binding")
+        validate_vectors(db)
+        stats = []
+        for snapshot_id, repository, commit in db.execute(
+            """
+            SELECT s.id, r.repository_key, s.commit_oid
+            FROM snapshots s JOIN repositories r ON r.id = s.repository_id
+            ORDER BY r.repository_key, s.commit_oid
+            """
+        ):
+            try:
+                repository_key(repository)
+            except InputError as error:
+                raise RefboundError("database contains an invalid repository identity") from error
+            _validate_snapshot(db, snapshot_id)
+            files, size = db.execute(
+                "SELECT count(*), coalesce(sum(length(original)), 0) "
+                "FROM source_files WHERE snapshot_id = ?",
+                (snapshot_id,),
+            ).fetchone()
+            occurrences, distinct_chunks = db.execute(
+                "SELECT count(*), count(DISTINCT chunk_sha256) "
+                "FROM occurrences WHERE snapshot_id = ?",
+                (snapshot_id,),
+            ).fetchone()
+            stats.append(
+                SnapshotStats(
+                    snapshot_id, repository, commit, files, size, occurrences, distinct_chunks
+                )
+            )
+
+        mode = db.execute("PRAGMA journal_mode").fetchone()[0]
+        counts = db.execute(
+            """
+            SELECT (SELECT count(*) FROM chunks), (SELECT count(*) FROM representations),
+                   (SELECT count(*) FROM embeddings), (SELECT count(*) FROM vector_coverage)
+            """
+        ).fetchone()
+        return Inventory(SCHEMA_VERSION, mode, stats, *counts)
