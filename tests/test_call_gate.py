@@ -18,7 +18,8 @@ def scopes(tmp_path: Path) -> tuple[Path, str, str]:
         b"def send(value, /, *, proxies=None): pass\n"
         b"def fallback(value=3, /, **options): pass\n"
         b"class Client:\n    def __init__(self, *, transport=None): pass\n"
-        b"class Options:\n    def __init__(receiver, **options): pass\n",
+        b"class Options:\n    def __init__(receiver, **options): pass\n"
+        b"class Named:\n    def __init__(self, **options): pass\n",
     )
     before = commit(repo, "older scope")
     _bind(path, repo, before, "1")
@@ -28,6 +29,7 @@ def scopes(tmp_path: Path) -> tuple[Path, str, str]:
         "def fallback(value=3, /, **options): pass\n"
         "class Client:\n    def __init__(self): pass\n"
         "class Options:\n    def __init__(name, **options): pass\n"
+        "class Named:\n    def __init__(self, *, __detail=None): pass\n"
     )
     after = commit(repo, "newer scope")
     _bind(path, repo, after, "2")
@@ -107,3 +109,13 @@ def test_constructor_implicit_receiver_is_already_bound(scopes: tuple[Path, str,
     assert report.verdict == "breaking"
     assert report.findings[0].before == "binds" and report.findings[0].after == "rejects"
     assert "multiple values" in report.findings[0].reason
+
+
+@pytest.mark.parametrize("keyword", [b"__detail", b"_Named__detail"])
+def test_constructor_with_mangled_parameter_is_uncertain(
+    scopes: tuple[Path, str, str], keyword: bytes
+) -> None:
+    path, _, _ = scopes
+    source = b"from demo import Named\nNamed(" + keyword + b"=42)\n"
+    report = check_calls(path, _DIST, "1", "2", "demo", source)
+    assert report.verdict == "inconclusive" and report.findings[0].after == "unknown"

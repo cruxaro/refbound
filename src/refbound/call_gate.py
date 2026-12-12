@@ -121,6 +121,10 @@ def _signature(endpoint: Endpoint) -> tuple[Signature, bool]:
     )
     if args.kwarg is not None:
         parameters.append(InspectParameter(args.kwarg.arg, InspectParameter.VAR_KEYWORD))
+    if constructor and any(
+        item.name.startswith("__") and not item.name.endswith("__") for item in parameters
+    ):
+        raise ValueError("constructor uses class-private parameter names")
     return Signature(parameters), constructor
 
 
