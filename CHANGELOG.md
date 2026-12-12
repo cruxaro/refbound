@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.0 candidate
+
+- Check a direct Python call against the declared signatures in two exact snapshots. Verify the declaration citations and optionally pin each commit.
+- Query BM25 with statistics scoped to one immutable snapshot using `bm25-scoped`.
+- Validate persisted version identities and citation envelopes. Explicit citation verification checks original source provenance.
+
+
 ## 0.1.0 experimental prerelease
 
 - Index immutable Markdown snapshots and resolve evidence to an exact Python package version.

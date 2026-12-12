@@ -18,11 +18,13 @@ from mcp import Client, StdioServerParameters
 _REQUIRED = {
     "refbound/cli.py",
     "refbound/mcp_server.py",
+    "refbound/call_gate.py",
+    "refbound/caller.py",
     "refbound/migrations/001.sql",
     "refbound/migrations/002.sql",
     "refbound/policies/m3-v1.json",
 }
-_VERSION = "0.1.0"
+_VERSION = "0.2.0"
 _FORBIDDEN = {
     ".cache",
     ".git",
@@ -116,11 +118,24 @@ async def _mcp(index: Path, citation: dict[str, Any], commit: str) -> None:
             "list_versions",
             "query_evidence",
             "compare_api",
+            "check_calls",
             "verify_citation",
         }
         rows = await client.call_tool("list_versions", {"package": "release-sample"})
         assert not rows.is_error
         assert rows.structured_content["versions"][0]["commit"] == commit
+        result = await client.call_tool(
+            "check_calls",
+            {
+                "package": "release-sample",
+                "from_version": "1",
+                "to_version": "2",
+                "import_package": "release_sample",
+                "source": "from release_sample import install\ninstall('a', proxies=None)\n",
+            },
+        )
+        assert not result.is_error and result.structured_content["verdict"] == "breaking"
+        assert result.structured_content["declarations"][0]["before"]["evidence"]
         reference = {"reference": citation["reference"], "quote": citation["quote"]}
         for release, status in (("1", "verified"), ("2", "invalid")):
             result = await client.call_tool(

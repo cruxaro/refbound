@@ -8,6 +8,7 @@ import griffe
 
 from refbound.api_store import (
     ApiCitation,
+    ApiInventory,
     ApiScope,
     check_inventory,
     citations,
@@ -19,7 +20,7 @@ from refbound.api_types import ANALYZER, Issue, Parameter, Symbol, import_name
 from refbound.database import connection, schema_version, transaction
 from refbound.inputs import RefboundError
 from refbound.resolution import Diagnostic, resolve_version
-from refbound.store import lookup_version
+from refbound.store import Binding, lookup_version
 
 _POS = {"positional_only", "positional_or_keyword"}
 _KEY = {"positional_or_keyword", "keyword_only"}
@@ -67,7 +68,13 @@ def _in_scope(name: str, prefix: str) -> bool:
     return name == prefix or name.startswith(prefix + ".")
 
 
-def _endpoint(db: sqlite3.Connection, package: str, pin: str, name: str) -> Endpoint:
+def _endpoint(
+    db: sqlite3.Connection,
+    package: str,
+    pin: str,
+    name: str,
+    inventories: dict[Binding, ApiInventory | None] | None = None,
+) -> Endpoint:
     resolved = resolve_version(package, pin, None)
     if resolved.target is None:
         diagnostics = (resolved.diagnostic,) if resolved.diagnostic else ()
@@ -85,7 +92,14 @@ def _endpoint(db: sqlite3.Connection, package: str, pin: str, name: str) -> Endp
         )
     scope = logical_scope(binding)
     try:
-        info = get_inventory(db, binding)
+        if inventories is not None and binding in inventories:
+            info = inventories[binding]
+        else:
+            info = get_inventory(db, binding)
+            if info is not None and info.analyzer == ANALYZER:
+                check_inventory(db, binding, info)
+            if inventories is not None:
+                inventories[binding] = info
         if info is None:
             return Endpoint(
                 pin,
@@ -110,7 +124,6 @@ def _endpoint(db: sqlite3.Connection, package: str, pin: str, name: str) -> Endp
                     Diagnostic("ANALYZER_INCOMPATIBLE", "API snapshot uses a different analyzer"),
                 ),
             )
-        check_inventory(db, binding, info)
         if not _in_scope(name, info.import_package):
             return Endpoint(
                 pin,

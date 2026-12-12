@@ -50,6 +50,16 @@ uv run --locked --offline refbound --db "$httpx_index" \
   verify-citation httpx --version 0.28.1 citation.json
 ```
 
+## Check your call sites
+
+The 0.2.0 candidate can check a Python file against two static API snapshots. For example, it identifies an existing call to `httpx.Client(proxies=...)` that binds at 0.27.2 and fails at 0.28.1. The report includes exact declaration citations and preserves uncertainty about dynamic calls. Use the [call-site guide](docs/check-calls.md) to run the CLI or MCP workflow.
+
+```sh
+refbound --db "$httpx_index" check-calls httpx 0.27.2 0.28.1   --import-package httpx caller.py
+```
+
+The optional `bm25-scoped` search mode uses only the requested snapshot's lexical statistics. This removes a ranking dependency on other indexed releases. It is retrieval-only and builds a bounded scratch FTS index per query. [Development benchmark](docs/development-benchmark.md)
+
 ## HTTPX compatibility example
 
 With both API snapshots built from the approved commits, compare `httpx.Client`. Its `app` and `proxies` keywords were removed in the target signature. The same removals are present in `httpx.AsyncClient`. Each side cites its own source. Structural comparison works without inference models.
@@ -61,7 +71,7 @@ uv run --locked --offline refbound --db "$httpx_index" \
 
 ## MCP integration
 
-The local server exposes `list_versions`, `query_evidence`, `compare_api`, and `verify_citation` over stdio. Its client cannot change the configured index or model paths. Copy the [example configuration](docs/refbound.example.toml) to an operator-managed location. Relative paths resolve from that file.
+The local server exposes `list_versions`, `query_evidence`, `compare_api`, `check_calls`, and `verify_citation` over stdio. Its client cannot change the configured index or model paths. Copy the [example configuration](docs/refbound.example.toml) to an operator-managed location. Relative paths resolve from that file.
 
 ```sh
 /absolute/path/to/refbound/.venv/bin/refbound --config /absolute/path/to/refbound.toml mcp

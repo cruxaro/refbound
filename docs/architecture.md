@@ -10,3 +10,17 @@ Refbound stores local evidence for immutable versions of Python distributions. I
 6. **Serve.** The CLI and four MCP tools use shared local operations. The MCP process opens the operator's database read-only, with one admission slot for inference and one for other reads. Model sessions initialize lazily. Native work may outlive a deadline until its current batch returns.
 
 The database supports schemas 1 and 2. Queries keep Markdown and API storage logically separate. The MCP wire protocol, application payload schemas, SQLite schema and package version are independently versioned. [Specification](../SPEC.md), [Security requirements](../SECURITY.md)
+
+
+```mermaid
+flowchart LR
+  Git[Committed docs and code] --> DB[Versioned SQLite snapshots]
+  DB --> Retrieval[Lexical, vector and symbol retrieval]
+  DB --> API[Static API inventory]
+  API --> Gate[Two-version call binding]
+  Caller[Caller AST] --> Gate
+  Gate --> Report[Cited CLI or MCP finding]
+  Retrieval --> Evidence[Verified source spans]
+```
+
+The caller check shares one read transaction across exact version bindings, API inventories and individual declaration lookups. It deduplicates verified declarations by dotted symbol and uses argument counts and names as inputs. The separate opt-in snapshot lexical search reads exact-snapshot rows and builds a bounded scratch FTS table. The database schema remains at version 2 and older Markdown-only indexes can still be opened.

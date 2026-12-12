@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 import sqlite3
+import stat
 import sys
 import tomllib
 from dataclasses import asdict, dataclass, replace
@@ -12,7 +13,16 @@ from importlib.metadata import version
 from pathlib import Path
 
 from refbound.api_store import ApiLimits, build_api
-from refbound.application import Reference, citation_input, compare_index, query_index, verify_index
+from refbound.application import (
+    Reference,
+    citation_input,
+    compare_index,
+    decode_json,
+    query_index,
+    verify_index,
+)
+from refbound.call_gate import check_calls
+from refbound.caller import MAX_CALLER_BYTES
 from refbound.database import connection, initialize, schema_version
 from refbound.embeddings import REPRESENTATION, ModelSettings, embedding_runtime
 from refbound.inputs import InputError, Limits, RefboundError
@@ -167,7 +177,9 @@ def _parser() -> argparse.ArgumentParser:
     search.add_argument("--version")
     search.add_argument("--lockfile", type=Path)
     search.add_argument("--symbol")
-    search.add_argument("--mode", choices=("bm25", "dense", "hybrid"), default="hybrid")
+    search.add_argument(
+        "--mode", choices=("bm25", "bm25-scoped", "dense", "hybrid"), default="hybrid"
+    )
     search.add_argument("--limit", type=int)
     search.add_argument(
         "--retrieval-only", action="store_true", help="return the M2 candidate ranking"
@@ -195,6 +207,16 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="also find version-scoped migration and release references",
     )
+    calls = commands.add_parser(
+        "check-calls", help="check direct written calls against two versions"
+    )
+    calls.add_argument("package")
+    calls.add_argument("from_version")
+    calls.add_argument("to_version")
+    calls.add_argument("--import-package", required=True)
+    calls.add_argument("--from-commit")
+    calls.add_argument("--to-commit")
+    calls.add_argument("source", help="regular UTF-8 Python file or - for stdin")
     verify = commands.add_parser("verify-citation", help="verify one exported citation")
     verify.add_argument("package")
     verify.add_argument("--version", required=True)
@@ -202,7 +224,7 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _citation_input(name: str) -> tuple[Reference, str]:
+def _citation_input(name: str) -> tuple[Reference, str, dict[str, object]]:
     try:
         if name == "-":
             raw = sys.stdin.buffer.read(524289)
@@ -214,12 +236,28 @@ def _citation_input(name: str) -> tuple[Reference, str]:
                 raw = source.read(524289)
         if len(raw) > 524288:
             raise InputError("citation input exceeds 512 KiB")
-        supplied = json.loads(raw)
-        return citation_input(supplied["reference"], supplied["quote"])
+        supplied = decode_json(raw.decode("utf-8"))
+        ref, quote = citation_input(supplied["reference"], supplied["quote"])
+        return ref, quote, supplied
     except (OSError, TypeError, ValueError, KeyError, AttributeError, RecursionError) as error:
         raise InputError(
             "provide an exported citation object with its reference and quote"
         ) from error
+
+
+def _call_source(name: str) -> bytes:
+    maximum = MAX_CALLER_BYTES
+    if name == "-":
+        raw = sys.stdin.buffer.read(maximum + 1)
+    else:
+        fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                raise InputError("caller input must be a regular file or stdin")
+            raw = source.read(maximum + 1)
+    if len(raw) > maximum:
+        raise InputError("caller input exceeds 128 KiB")
+    return raw
 
 
 def _migration_documentation(
@@ -410,10 +448,30 @@ def main(argv: list[str] | None = None) -> int:
                 endpoint.completeness == "invalid" for endpoint in (report.before, report.after)
             ):
                 exit_code = 1
+        elif args.command == "check-calls":
+            call_report = check_calls(
+                db_path,
+                args.package,
+                args.from_version,
+                args.to_version,
+                args.import_package,
+                _call_source(args.source),
+                old_commit=args.from_commit,
+                new_commit=args.to_commit,
+            )
+            result = asdict(call_report)
+            exit_code = {"breaking": 3, "inconclusive": 4, "binds-both": 0}[call_report.verdict]
         elif args.command == "verify-citation":
             try:
-                ref, quote = _citation_input(args.citation)
+                ref, quote, supplied = _citation_input(args.citation)
                 result = verify_index(db_path, args.package, args.version, ref, quote)
+                verified = result["citation"]
+                for name, value in supplied.items():
+                    # Compare JSON types, including booleans vs integers and arrays vs tuples.
+                    if name not in verified or json.dumps(value, sort_keys=True) != json.dumps(
+                        verified[name], sort_keys=True
+                    ):
+                        raise RefboundError("supplied citation fields differ from verified source")
             except InputError as error:
                 result = {
                     "citation_status": "invalid",
