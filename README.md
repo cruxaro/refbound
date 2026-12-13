@@ -13,9 +13,11 @@ When documentation and installed code differ, Refbound resolves each request to 
 
 ## Installation
 
-Use Python 3.12.16 and uv 0.13.13. Refbound v0.1.0 was verified on macOS arm64 and Linux x86-64. Use the locked environment for installation and later offline operations.
+Use Python 3.12.16 and uv 0.13.13. Refbound v0.1.0 was verified on macOS arm64 and Linux x86-64. Use the locked environment for installation and later offline operations. Sign in to GitHub CLI with access to the private repository.
 
 ```sh
+gh repo clone cruxaro/refbound
+cd refbound
 uv sync --locked --python 3.12.16
 uv run --locked --offline refbound --version
 ```
